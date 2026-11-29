@@ -59,7 +59,9 @@ pub struct Variable {
     pub name: String,
     pub vtype: Vtype,
     pub value_uint64: u64,
+    /// UTF-8 text view for existing callers. Use as_bytes() for DVM string values.
     pub value_string: String,
+    binary_value: Option<Vec<u8>>,
 }
 
 impl Variable {
@@ -69,6 +71,7 @@ impl Variable {
             vtype: Vtype::Uint64,
             value_uint64: v,
             value_string: String::new(),
+            binary_value: None,
         }
     }
     pub fn new_string(name: &str, v: &str) -> Variable {
@@ -77,7 +80,24 @@ impl Variable {
             vtype: Vtype::String,
             value_uint64: 0,
             value_string: v.into(),
+            binary_value: None,
         }
+    }
+
+    fn from_bytes(name: &str, bytes: Vec<u8>) -> Self {
+        let mut var = Self::new_string(name, "");
+        match String::from_utf8(bytes) {
+            Ok(text) => var.value_string = text,
+            Err(err) => var.binary_value = Some(err.into_bytes()),
+        }
+        var
+    }
+
+    /// Byte-exact DVM string, including non-UTF-8 values from chain storage.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.binary_value
+            .as_deref()
+            .unwrap_or_else(|| self.value_string.as_bytes())
     }
 
     /// Go Variable.MarshalBinary: uvarint(value)‖type, or raw string‖type.
@@ -91,7 +111,7 @@ impl Variable {
                 out.extend_from_slice(&buf[..n]);
             }
             Vtype::String => {
-                out.extend_from_slice(self.value_string.as_bytes());
+                out.extend_from_slice(self.as_bytes());
             }
         }
         out.push(self.vtype as u8);
@@ -106,7 +126,7 @@ impl Variable {
                 let mut buf = [0u8; 10];
                 (put_uvarint(&mut buf, self.value_uint64) + 1) as i64
             }
-            Vtype::String => (self.value_string.len() + 1) as i64,
+            Vtype::String => (self.as_bytes().len() + 1) as i64,
         }
     }
 
@@ -127,14 +147,10 @@ impl Variable {
                     vtype,
                     value_uint64: v,
                     value_string: String::new(),
+                    binary_value: None,
                 })
             }
-            Vtype::String => Ok(Variable {
-                name: String::new(),
-                vtype,
-                value_uint64: 0,
-                value_string: String::from_utf8_lossy(&data[..data.len() - 1]).into_owned(),
-            }),
+            Vtype::String => Ok(Self::from_bytes("", data[..data.len() - 1].to_vec())),
         }
     }
 }
@@ -389,6 +405,7 @@ fn parse_function_line(
                 vtype: Vtype::Invalid,
                 value_uint64: 0,
                 value_string: String::new(),
+                binary_value: None,
             },
             lines: BTreeMap::new(),
             line_numbers: Vec::new(),
@@ -439,6 +456,7 @@ fn parse_function_line(
                 vtype: param_type,
                 value_uint64: 0,
                 value_string: String::new(),
+                binary_value: None,
             });
             pos += 1;
         }
@@ -450,6 +468,7 @@ fn parse_function_line(
                 vtype: Vtype::Invalid,
                 value_uint64: 0,
                 value_string: String::new(),
+                binary_value: None,
             };
         } else {
             let rt = Vtype::from_name(&line[pos]);
@@ -464,6 +483,7 @@ fn parse_function_line(
                 vtype: rt,
                 value_uint64: 0,
                 value_string: String::new(),
+                binary_value: None,
             };
         }
         *function = Some(f);
@@ -559,7 +579,7 @@ pub struct BlockchainInput {
     pub scid: [u8; 32],
     pub blid: [u8; 32],
     pub txid: [u8; 32],
-    pub signer: String,
+    pub signer: Vec<u8>,
     pub bl_height: u64,
     pub bl_topoheight: u64,
     pub bl_timestamp: u64,
@@ -615,7 +635,7 @@ impl SharedState {
                 scid: *scid,
                 blid: *blid,
                 txid: *txid,
-                signer: String::from_utf8_lossy(signer).to_string(),
+                signer: signer.to_vec(),
                 bl_height,
                 bl_topoheight,
                 bl_timestamp,
@@ -656,7 +676,7 @@ impl SharedState {
 #[derive(Debug, Clone)]
 pub struct TXStorage {
     pub scid: [u8; 32],
-    pub raw_keys: HashMap<String, Vec<u8>>,
+    pub raw_keys: HashMap<Vec<u8>, Vec<u8>>,
     /// External transfers accumulated during SC execution, keyed by sender
     /// SCID (mirrors Go `TX_Storage.Transfers map[crypto.Hash]SC_Transfers`).
     /// On a successful call (RETURN 0), sc.go:323 copies `Transfers[scid].TransferE`
@@ -856,7 +876,7 @@ pub fn run_smart_contract_internal(
                     scid: [0; 32],
                     blid: [0; 32],
                     txid: [0; 32],
-                    signer: String::new(),
+                    signer: Vec::new(),
                     bl_height: 0,
                     bl_topoheight: 0,
                     bl_timestamp: 0,
@@ -885,6 +905,7 @@ pub fn run_smart_contract_internal(
             vtype: function_call.return_value.vtype,
             value_uint64: 0,
             value_string: String::new(),
+            binary_value: None,
         },
         version: String::new(),
     };
@@ -908,6 +929,7 @@ pub fn run_smart_contract_internal(
             vtype: p.vtype,
             value_uint64: 0,
             value_string: String::new(),
+            binary_value: None,
         };
         match p.vtype {
             Vtype::Uint64 => {
@@ -1077,8 +1099,9 @@ impl DVMInterpreter {
                 self.locals.get_mut(&line[0]).unwrap().value_uint64 = v;
             }
             Vtype::String => {
-                let v = expr_value.as_string().ok_or("type mismatch")?;
-                self.locals.get_mut(&line[0]).unwrap().value_string = v;
+                let v = expr_value.into_bytes().ok_or("type mismatch")?;
+                self.locals
+                    .insert(line[0].clone(), Variable::from_bytes(&line[0], v));
             }
             _ => {
                 return Err(format!(
@@ -1176,7 +1199,8 @@ impl DVMInterpreter {
                 self.return_value.value_uint64 = expr_value.as_uint64().ok_or("type mismatch")?;
             }
             Vtype::String => {
-                self.return_value.value_string = expr_value.as_string().ok_or("type mismatch")?;
+                self.return_value =
+                    Variable::from_bytes("", expr_value.into_bytes().ok_or("type mismatch")?);
             }
             _ => panic!("unexpected data type"),
         }
@@ -1208,7 +1232,7 @@ impl DVMInterpreter {
 #[derive(Debug, Clone)]
 pub enum Expr {
     Int(u64),
-    Str(String),
+    Str(Vec<u8>),
     Ident(String),
     Unary(char, Box<Expr>),
     Binary(char, Box<Expr>, Box<Expr>),
@@ -1219,7 +1243,7 @@ pub enum Expr {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExprValue {
     Uint64(u64),
-    String(String),
+    String(Vec<u8>),
 }
 
 impl ExprValue {
@@ -1229,9 +1253,9 @@ impl ExprValue {
             _ => None,
         }
     }
-    fn as_string(&self) -> Option<String> {
+    fn into_bytes(self) -> Option<Vec<u8>> {
         match self {
-            ExprValue::String(v) => Some(v.clone()),
+            ExprValue::String(v) => Some(v),
             _ => None,
         }
     }
@@ -1463,38 +1487,38 @@ fn parse_uint(s: &str) -> Result<u64, ()> {
     Ok(v)
 }
 
-fn unquote(s: &str) -> String {
+fn unquote(s: &str) -> Vec<u8> {
     // minimal Go strconv.Unquote subset (escapes the DVM SCs actually use)
-    let mut out = String::new();
+    let mut out = Vec::new();
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
         if c == '\\' {
             match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some('"') => out.push('"'),
-                Some('\'') => out.push('\''),
-                Some('\\') => out.push('\\'),
+                Some('n') => out.push(b'\n'),
+                Some('t') => out.push(b'\t'),
+                Some('r') => out.push(b'\r'),
+                Some('"') => out.push(b'"'),
+                Some('\'') => out.push(b'\''),
+                Some('\\') => out.push(b'\\'),
                 Some('x') => {
                     let h: String = chars.by_ref().take(2).collect();
                     if let Ok(v) = u8::from_str_radix(&h, 16) {
-                        out.push(v as char);
+                        out.push(v);
                     }
                 }
                 Some('u') => {
                     let h: String = chars.by_ref().take(4).collect();
                     if let Ok(v) = u32::from_str_radix(&h, 16) {
                         if let Some(c) = char::from_u32(v) {
-                            out.push(c);
+                            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
                         }
                     }
                 }
-                Some(other) => out.push(other),
+                Some(other) => out.extend_from_slice(other.encode_utf8(&mut [0; 4]).as_bytes()),
                 None => {}
             }
         } else {
-            out.push(c);
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
         }
     }
     out
@@ -1522,7 +1546,7 @@ impl DVMInterpreter {
                 let v = &self.locals[name];
                 match v.vtype {
                     Vtype::Uint64 => Ok(ExprValue::Uint64(v.value_uint64)),
-                    Vtype::String => Ok(ExprValue::String(v.value_string.clone())),
+                    Vtype::String => Ok(ExprValue::String(v.as_bytes().to_vec())),
                     _ => panic!("unexpected data type"),
                 }
             }
@@ -1559,7 +1583,9 @@ impl DVMInterpreter {
         // string + uint64 auto-concat
         if let (ExprValue::String(l), ExprValue::Uint64(r)) = (&left, &right) {
             if op == '+' {
-                return Ok(ExprValue::String(format!("{}{}", l, r)));
+                let mut bytes = l.clone();
+                bytes.extend_from_slice(r.to_string().as_bytes());
+                return Ok(ExprValue::String(bytes));
             }
         }
         // type check: must be same type
@@ -1587,12 +1613,13 @@ impl DVMInterpreter {
             _ => {}
         }
         match (left, right) {
-            (ExprValue::String(l), ExprValue::String(r)) => match op {
+            (ExprValue::String(mut l), ExprValue::String(r)) => match op {
                 '+' => {
                     if l.len() + r.len() >= 1024 * 1024 {
                         panic!("too big string value");
                     }
-                    Ok(ExprValue::String(l + &r))
+                    l.extend_from_slice(&r);
+                    Ok(ExprValue::String(l))
                 }
                 '=' => Ok(ExprValue::Uint64(if l == r { 1 } else { 0 })),
                 '!' => Ok(ExprValue::Uint64(if l != r { 1 } else { 0 })),
@@ -1677,26 +1704,19 @@ impl DVMInterpreter {
                 args.len()
             );
         }
-        let mut arguments: HashMap<String, String> = HashMap::new();
-        for (i, p) in function_call.params.iter().enumerate() {
-            let v = self.eval(&args[i])?;
-            match p.vtype {
-                Vtype::Uint64 => {
-                    arguments.insert(
-                        p.name.clone(),
-                        format!("{}", v.as_uint64().ok_or("type mismatch")?),
-                    );
-                }
-                Vtype::String => {
-                    arguments.insert(p.name.clone(), v.as_string().ok_or("type mismatch")?);
-                }
-                _ => {}
+        let mut arguments = HashMap::new();
+        for (param, arg) in function_call.params.iter().zip(args) {
+            let mut variable = convert_to_variable(self.eval(arg)?);
+            if variable.vtype != param.vtype {
+                return Err("type mismatch".into());
             }
+            variable.name = param.name.clone();
+            arguments.insert(param.name.clone(), variable);
         }
-        let result = self.run_smart_contract_internal(&function_call.name, &arguments)?;
+        let result = self.run_smart_contract_internal(&function_call.name, arguments)?;
         match function_call.return_value.vtype {
             Vtype::Uint64 => Ok(ExprValue::Uint64(result.value_uint64)),
-            Vtype::String => Ok(ExprValue::String(result.value_string)),
+            Vtype::String => Ok(ExprValue::String(result.as_bytes().to_vec())),
             _ => Ok(ExprValue::Uint64(0)),
         }
     }
@@ -1704,7 +1724,7 @@ impl DVMInterpreter {
     fn run_smart_contract_internal(
         &mut self,
         entry_point: &str,
-        params: &HashMap<String, String>,
+        params: HashMap<String, Variable>,
     ) -> Result<Variable, String> {
         let function_call = match self.sc.functions.get(entry_point) {
             Some(f) => f.clone(),
@@ -1717,7 +1737,7 @@ impl DVMInterpreter {
         };
         // save interpreter state, run a fresh one
         let saved = std::mem::replace(&mut self.f, function_call.clone());
-        let saved_locals = std::mem::replace(&mut self.locals, HashMap::new());
+        let saved_locals = std::mem::replace(&mut self.locals, params);
         let saved_ret = std::mem::replace(
             &mut self.return_value,
             Variable {
@@ -1725,32 +1745,9 @@ impl DVMInterpreter {
                 vtype: function_call.return_value.vtype,
                 value_uint64: 0,
                 value_string: String::new(),
+                binary_value: None,
             },
         );
-        // parse params into locals
-        for p in &function_call.params {
-            let value = params.get(&p.name).ok_or_else(|| {
-                format!(
-                    "Argument \"{}\" is missing while invoking \"{}\"",
-                    p.name, entry_point
-                )
-            })?;
-            let mut variable = Variable {
-                name: p.name.clone(),
-                vtype: p.vtype,
-                value_uint64: 0,
-                value_string: String::new(),
-            };
-            match p.vtype {
-                Vtype::Uint64 => {
-                    variable.value_uint64 =
-                        parse_uint(value).map_err(|_| format!("bad uint64 param {}", value))?;
-                }
-                Vtype::String => variable.value_string = value.clone(),
-                _ => panic!("unknown parameter type cannot have parameters"),
-            }
-            self.locals.insert(p.name.clone(), variable);
-        }
         self.state.monitor_recursion += 1;
         let result = self.interpret_smart_contract();
         let result_var = self.return_value.clone();
@@ -1829,7 +1826,7 @@ fn builtin_version(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue,
     let v = dvm.eval(&args[0])?;
     match v {
         ExprValue::String(s) => {
-            dvm.version = s;
+            dvm.version = String::from_utf8(s).map_err(|_| "unsupported version format")?;
             Ok(ExprValue::Uint64(1))
         }
         _ => panic!("unsupported version format"),
@@ -1853,7 +1850,7 @@ fn builtin_load(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, St
     }
     Ok(match result.vtype {
         Vtype::Uint64 => ExprValue::Uint64(result.value_uint64),
-        Vtype::String => ExprValue::String(result.value_string),
+        Vtype::String => ExprValue::String(result.as_bytes().to_vec()),
         Vtype::Invalid => ExprValue::Uint64(0), // default for uninitialized
         _ => return Err(format!("load: unhandled vtype {:?}", result.vtype)),
     })
@@ -1921,7 +1918,7 @@ fn builtin_mapget(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, 
         .ok_or("This variable cannot be obtained")?;
     Ok(match v.vtype {
         Vtype::Uint64 => ExprValue::Uint64(v.value_uint64),
-        Vtype::String => ExprValue::String(v.value_string),
+        Vtype::String => ExprValue::String(v.as_bytes().to_vec()),
         _ => panic!("This variable cannot be obtained"),
     })
 }
@@ -1957,30 +1954,22 @@ fn builtin_random(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, 
 
 fn builtin_scid(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, String> {
     checkargscount(0, args.len());
-    Ok(ExprValue::String(
-        String::from_utf8_lossy(&dvm.state.chain_inputs.scid).into_owned(),
-    ))
+    Ok(ExprValue::String(dvm.state.chain_inputs.scid.to_vec()))
 }
 
 fn builtin_blid(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, String> {
     checkargscount(0, args.len());
-    Ok(ExprValue::String(
-        String::from_utf8_lossy(&dvm.state.chain_inputs.blid).into_owned(),
-    ))
+    Ok(ExprValue::String(dvm.state.chain_inputs.blid.to_vec()))
 }
 
 fn builtin_txid(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, String> {
     checkargscount(0, args.len());
-    Ok(ExprValue::String(
-        String::from_utf8_lossy(&dvm.state.chain_inputs.txid).into_owned(),
-    ))
+    Ok(ExprValue::String(dvm.state.chain_inputs.txid.to_vec()))
 }
 
 fn builtin_dero(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, String> {
     checkargscount(0, args.len());
-    Ok(ExprValue::String(
-        String::from_utf8_lossy(&dvm.state.scid_zero).into_owned(),
-    ))
+    Ok(ExprValue::String(dvm.state.scid_zero.to_vec()))
 }
 
 fn builtin_block_height(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, String> {
@@ -2008,7 +1997,7 @@ fn builtin_update_sc_code(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<Exp
                 balance: false,
                 key: Variable::new_string("", "C"),
             };
-            dvm.state.store.store(&dkey, &Variable::new_string("", &s));
+            dvm.state.store.store(&dkey, &Variable::from_bytes("", s));
             Ok(ExprValue::Uint64(1))
         }
         _ => Ok(ExprValue::Uint64(0)),
@@ -2020,7 +2009,7 @@ fn builtin_is_address_valid(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<E
     let addr = dvm.eval(&args[0])?;
     match addr {
         ExprValue::String(s) => {
-            if s.len() == 33 && crate::curve::decode_compressed(s.as_bytes()).is_ok() {
+            if s.len() == 33 && crate::curve::decode_compressed(&s).is_ok() {
                 Ok(ExprValue::Uint64(1))
             } else {
                 Ok(ExprValue::Uint64(0))
@@ -2036,13 +2025,13 @@ fn builtin_address_raw(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprVa
     match addr {
         ExprValue::String(s) => {
             // bech32 → compressed 33-byte key
-            if let Ok(pk) = crate::rpc_addr::address_to_compressed(&s) {
-                Ok(ExprValue::String(String::from_utf8_lossy(&pk).into_owned()))
-            } else {
-                Ok(ExprValue::String(String::new()))
-            }
+            let key = std::str::from_utf8(&s)
+                .ok()
+                .and_then(|addr| crate::rpc_addr::address_to_compressed(addr).ok())
+                .unwrap_or_default();
+            Ok(ExprValue::String(key))
         }
-        _ => Ok(ExprValue::String(String::new())),
+        _ => Ok(ExprValue::String(Vec::new())),
     }
 }
 
@@ -2052,16 +2041,16 @@ fn builtin_address_string(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<Exp
     match addr {
         ExprValue::String(s) => {
             if s.len() == 33 {
-                if let Ok(addr_str) = crate::rpc_addr::compressed_to_address(s.as_bytes()) {
-                    Ok(ExprValue::String(addr_str))
+                if let Ok(addr_str) = crate::rpc_addr::compressed_to_address(&s) {
+                    Ok(ExprValue::String(addr_str.into_bytes()))
                 } else {
-                    Ok(ExprValue::String(String::new()))
+                    Ok(ExprValue::String(Vec::new()))
                 }
             } else {
-                Ok(ExprValue::String(String::new()))
+                Ok(ExprValue::String(Vec::new()))
             }
         }
-        _ => Ok(ExprValue::String(String::new())),
+        _ => Ok(ExprValue::String(Vec::new())),
     }
 }
 
@@ -2073,17 +2062,17 @@ fn builtin_send_dero_to_address(
     let addr = dvm.eval(&args[0])?;
     let amount = dvm.eval(&args[1])?;
     let addr_s = addr
-        .as_string()
+        .into_bytes()
         .ok_or("address must be valid DERO network address")?;
     if std::env::var("SC_DEBUG").is_ok() {
         eprintln!(
             "SEND_DERO addr len={} hex={:?}",
             addr_s.len(),
-            hex::encode(addr_s.as_bytes())
+            hex::encode(&addr_s)
         );
     }
     // Go: DecodeCompressed([]byte(addr)) — a 33-byte compressed point
-    if !(addr_s.len() == 33 && crate::curve::decode_compressed(addr_s.as_bytes()).is_ok()) {
+    if !(addr_s.len() == 33 && crate::curve::decode_compressed(&addr_s).is_ok()) {
         return Err("address must be valid DERO network address".into());
     }
     let amount = amount.as_uint64().ok_or("amount must be valid  uint64")?;
@@ -2105,13 +2094,13 @@ fn builtin_send_asset_to_address(
     let amount = dvm.eval(&args[1])?;
     let asset = dvm.eval(&args[2])?;
     let addr_s = addr
-        .as_string()
+        .into_bytes()
         .ok_or("address must be valid DERO network address")?;
-    if !(addr_s.len() == 33 && crate::curve::decode_compressed(addr_s.as_bytes()).is_ok()) {
+    if !(addr_s.len() == 33 && crate::curve::decode_compressed(&addr_s).is_ok()) {
         panic!("address must be valid DERO network address");
     }
     let amount = amount.as_uint64().ok_or("amount must be valid  uint64")?;
-    let asset_s = asset.as_string().ok_or("asset must be valid string")?;
+    let asset_s = asset.into_bytes().ok_or("asset must be valid string")?;
     if amount == 0 {
         return Ok(ExprValue::Uint64(amount));
     }
@@ -2119,7 +2108,7 @@ fn builtin_send_asset_to_address(
         panic!("asset must be valid string of 32 byte length");
     }
     let mut asset_bytes = [0u8; 32];
-    asset_bytes.copy_from_slice(asset_s.as_bytes());
+    asset_bytes.copy_from_slice(&asset_s);
     dvm.state
         .store
         .send_external(dvm.state.chain_inputs.scid, asset_bytes, addr_s, amount);
@@ -2135,12 +2124,12 @@ fn builtin_derovalue(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValu
 fn builtin_assetvalue(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, String> {
     checkargscount(1, args.len());
     let asset = dvm.eval(&args[0])?;
-    let asset_s = asset.as_string().ok_or("asset must be valid string")?;
+    let asset_s = asset.into_bytes().ok_or("asset must be valid string")?;
     if asset_s.len() != 32 {
         panic!("asset must be valid string of 32 byte length");
     }
     let mut asset_bytes = [0u8; 32];
-    asset_bytes.copy_from_slice(asset_s.as_bytes());
+    asset_bytes.copy_from_slice(&asset_s);
     Ok(ExprValue::Uint64(
         *dvm.state.assets.get(&asset_bytes).unwrap_or(&0),
     ))
@@ -2149,17 +2138,23 @@ fn builtin_assetvalue(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprVal
 fn builtin_itoa(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, String> {
     checkargscount(1, args.len());
     let v = dvm.eval(&args[0])?;
-    Ok(ExprValue::String(format!(
-        "{}",
-        v.as_uint64().ok_or("itoa argument must be valid uint64")?
-    )))
+    Ok(ExprValue::String(
+        v.as_uint64()
+            .ok_or("itoa argument must be valid uint64")?
+            .to_string()
+            .into_bytes(),
+    ))
 }
 
 fn builtin_atoi(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, String> {
     checkargscount(1, args.len());
     let v = dvm.eval(&args[0])?;
-    let s = v.as_string().ok_or("atoi argument must be valid string")?;
-    let u: u64 = s.trim().parse().map_err(|_| "bad atoi".to_string())?;
+    let s = v.into_bytes().ok_or("atoi argument must be valid string")?;
+    let u: u64 = std::str::from_utf8(&s)
+        .map_err(|_| "bad atoi")?
+        .trim()
+        .parse()
+        .map_err(|_| "bad atoi".to_string())?;
     Ok(ExprValue::Uint64(u))
 }
 
@@ -2167,57 +2162,59 @@ fn builtin_strlen(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, 
     checkargscount(1, args.len());
     let v = dvm.eval(&args[0])?;
     Ok(ExprValue::Uint64(
-        v.as_string()
+        v.into_bytes()
             .ok_or("strlen argument must be valid string")?
             .len() as u64,
     ))
 }
 
-/// Build a Rust String that holds raw (possibly non-UTF-8) bytes, matching
-/// Go's byte-string semantics (`string(hash[:])`). The DVM treats string
-/// values as opaque byte strings (as_bytes/len/concat/hex), never as UTF-8,
-/// so this is safe and byte-exact.
-fn raw_bytes_string(bytes: &[u8]) -> String {
-    unsafe { String::from_utf8_unchecked(bytes.to_vec()) }
-}
-
 fn builtin_sha256(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, String> {
     checkargscount(1, args.len());
     let v = dvm.eval(&args[0])?;
-    let s = v.as_string().ok_or("input argument must be valid string")?;
-    let h = crate::sha2_256(s.as_bytes());
-    Ok(ExprValue::String(raw_bytes_string(&h)))
+    let s = v
+        .into_bytes()
+        .ok_or("input argument must be valid string")?;
+    let h = crate::sha2_256(&s);
+    Ok(ExprValue::String(h.to_vec()))
 }
 
 fn builtin_sha3256(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, String> {
     checkargscount(1, args.len());
     let v = dvm.eval(&args[0])?;
-    let s = v.as_string().ok_or("input argument must be valid string")?;
-    let h = crate::sha3_256(s.as_bytes());
-    Ok(ExprValue::String(raw_bytes_string(&h)))
+    let s = v
+        .into_bytes()
+        .ok_or("input argument must be valid string")?;
+    let h = crate::sha3_256(&s);
+    Ok(ExprValue::String(h.to_vec()))
 }
 
 fn builtin_keccak256(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, String> {
     checkargscount(1, args.len());
     let v = dvm.eval(&args[0])?;
-    let s = v.as_string().ok_or("input argument must be valid string")?;
-    let h = crate::keccak::keccak256(s.as_bytes());
-    Ok(ExprValue::String(raw_bytes_string(&h)))
+    let s = v
+        .into_bytes()
+        .ok_or("input argument must be valid string")?;
+    let h = crate::keccak::keccak256(&s);
+    Ok(ExprValue::String(h.to_vec()))
 }
 
 fn builtin_hex(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, String> {
     checkargscount(1, args.len());
     let v = dvm.eval(&args[0])?;
-    let s = v.as_string().ok_or("input argument must be valid string")?;
-    Ok(ExprValue::String(hex::encode(s.as_bytes())))
+    let s = v
+        .into_bytes()
+        .ok_or("input argument must be valid string")?;
+    Ok(ExprValue::String(hex::encode(s).into_bytes()))
 }
 
 fn builtin_hexdecode(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, String> {
     checkargscount(1, args.len());
     let v = dvm.eval(&args[0])?;
-    let s = v.as_string().ok_or("input argument must be valid string")?;
+    let s = v
+        .into_bytes()
+        .ok_or("input argument must be valid string")?;
     let b = hex::decode(&s).map_err(|e| e.to_string())?;
-    Ok(ExprValue::String(String::from_utf8_lossy(&b).into_owned()))
+    Ok(ExprValue::String(b))
 }
 
 fn builtin_min(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, String> {
@@ -2250,7 +2247,7 @@ fn builtin_substr(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, 
     checkargscount(3, args.len());
     let input = dvm
         .eval(&args[0])?
-        .as_string()
+        .into_bytes()
         .ok_or("input argument must be valid string")?;
     let start = dvm
         .eval(&args[1])?
@@ -2260,17 +2257,14 @@ fn builtin_substr(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, 
         .eval(&args[2])?
         .as_uint64()
         .ok_or("input argument must be valid uint64")?;
-    let asbytes = input.as_bytes();
-    if start >= asbytes.len() as u64 {
-        return Ok(ExprValue::String(String::new()));
+    let size = input.len() as u64;
+    if start >= size {
+        return Ok(ExprValue::String(Vec::new()));
     }
-    let mut length = length;
-    if start + length > asbytes.len() as u64 {
-        length = asbytes.len() as u64 - start;
-    }
-    let sub =
-        String::from_utf8_lossy(&asbytes[start as usize..(start + length) as usize]).into_owned();
-    Ok(ExprValue::String(sub))
+    let end = start + length.min(size - start);
+    Ok(ExprValue::String(
+        input[start as usize..end as usize].to_vec(),
+    ))
 }
 
 fn builtin_panic(_dvm: &mut DVMInterpreter, _args: &[Expr]) -> Result<ExprValue, String> {
@@ -2280,7 +2274,7 @@ fn builtin_panic(_dvm: &mut DVMInterpreter, _args: &[Expr]) -> Result<ExprValue,
 fn convert_to_variable(v: ExprValue) -> Variable {
     match v {
         ExprValue::Uint64(k) => Variable::new_uint64("", k),
-        ExprValue::String(k) => Variable::new_string("", &k),
+        ExprValue::String(k) => Variable::from_bytes("", k),
     }
 }
 
@@ -2297,7 +2291,7 @@ impl DataKey {
     pub fn marshal_binary_panic(&self) -> Vec<u8> {
         if self.balance {
             match self.key.vtype {
-                Vtype::String => return self.key.value_string.as_bytes().to_vec(),
+                Vtype::String => return self.key.as_bytes().to_vec(),
                 _ => panic!("balance keys can only be string"),
             }
         }
@@ -2309,10 +2303,7 @@ impl TXStorage {
     pub fn load(&mut self, dkey: &DataKey, found: &mut u64) -> Variable {
         *found = 0;
         let kbytes = dkey.marshal_binary_panic();
-        if let Some(result) = self
-            .raw_keys
-            .get(&String::from_utf8_lossy(&kbytes).into_owned())
-        {
+        if let Some(result) = self.raw_keys.get(&kbytes) {
             *found = 1;
             let value =
                 Variable::unmarshal_binary(result).unwrap_or_else(|_| panic!("corruption in DB"));
@@ -2334,6 +2325,7 @@ impl TXStorage {
                 vtype: Vtype::Invalid,
                 value_uint64: 0,
                 value_string: String::new(),
+                binary_value: None,
             };
             state.consume_storage_gas(1.max(v.length() / 10));
         }
@@ -2342,6 +2334,7 @@ impl TXStorage {
             vtype: Vtype::Invalid,
             value_uint64: 0,
             value_string: String::new(),
+            binary_value: None,
         }
     }
 
@@ -2351,28 +2344,26 @@ impl TXStorage {
         if let Some(state) = &mut self.state {
             state.consume_storage_gas(vbytes.len() as i64);
         }
-        self.raw_keys
-            .insert(String::from_utf8_lossy(&kbytes).into_owned(), vbytes);
+        self.raw_keys.insert(kbytes, vbytes);
     }
 
     pub fn delete(&mut self, dkey: &DataKey) {
         let kbytes = dkey.marshal_binary_panic();
-        self.raw_keys
-            .insert(String::from_utf8_lossy(&kbytes).into_owned(), Vec::new());
+        self.raw_keys.insert(kbytes, Vec::new());
     }
 
     pub fn send_external(
         &mut self,
         sender_scid: [u8; 32],
         asset: [u8; 32],
-        addr: String,
+        addr: impl AsRef<[u8]>,
         amount: u64,
     ) {
         // Mirror Go TX_Storage.SendExternal: append a TransferExternal to the
         // transfers accumulated for this sender SCID. The address arrives as a
         // 33-byte compressed-point string (validated by the caller).
         let mut address = [0u8; 33];
-        let b = addr.as_bytes();
+        let b = addr.as_ref();
         let n = b.len().min(33);
         address[..n].copy_from_slice(&b[..n]);
         self.transfers
@@ -2393,6 +2384,79 @@ impl TXStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_chain_ids_hashlocks_and_payouts() {
+        let code = r#"
+Function Inspect(pre String, recipient String) String
+10 DIM raw AS String
+20 LET raw = HEXDECODE(pre)
+30 STORE("fund_tx", HEX(TXID()))
+40 STORE("hashlock", HEX(SHA256(raw)))
+50 STORE("sender", SIGNER())
+60 STORE(HEXDECODE("fe"), raw)
+70 STORE(HEXDECODE("ff"), TXID())
+80 STORE("output", HEX(SUBSTR(raw, 1, 3)))
+90 STORE("asset_value", ASSETVALUE(SCID()))
+100 SEND_DERO_TO_ADDRESS(ADDRESS_RAW(recipient), 17)
+110 RETURN HEX(SCID()) + HEX(BLID())
+End Function
+"#;
+        let sc = parse_smart_contract(code).unwrap();
+        let scid = [0xf1; 32];
+        let blid = [0xd8; 32];
+        let txid = [0xfe; 32];
+        let signer: [u8; 33] =
+            hex::decode("1f9bcc1208dee302769931ad378a4c0c4b2c21b0cfb3e752607e12d2b6fa642500")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let address = crate::rpc_addr::compressed_to_address(&signer).unwrap();
+        let mut state = SharedState::new(&scid, &blid, &txid, &signer, 1, 1, 1);
+        state.assets.insert(scid, 29);
+        let pre = "00ff80c328007fc3a9e282acfeffeeddccbbaa9988776655443322110099aabb";
+        let params = HashMap::from([("pre".into(), pre.into()), ("recipient".into(), address)]);
+        let ret = run_smart_contract(&sc, "Inspect", &mut state, &params).unwrap();
+        assert_eq!(ret.value_string, hex::encode(scid) + &hex::encode(blid));
+        let stored = |key: &[u8]| {
+            let mut k = key.to_vec();
+            k.push(Vtype::String as u8);
+            Variable::unmarshal_binary(&state.store.raw_keys[&k]).unwrap()
+        };
+        assert_eq!(stored(b"fund_tx").value_string, "fe".repeat(32));
+        assert_eq!(
+            stored(b"hashlock").value_string,
+            "4c49393e156c05aec54179f93a1019cd55eb37ec7ae42dae9bb1dd4e0ca6ea33"
+        );
+        assert_eq!(stored(b"sender").as_bytes(), signer);
+        assert_eq!(stored(&[0xfe]).as_bytes(), hex::decode(pre).unwrap());
+        assert_eq!(stored(&[0xff]).as_bytes(), txid);
+        assert_eq!(stored(b"output").value_string, "ff80c3");
+        assert_eq!(stored(b"asset_value").value_uint64, 29);
+        assert_eq!(state.store.transfers[&scid].len(), 1);
+        assert_eq!(state.store.transfers[&scid][0].address, signer);
+        assert_eq!(state.store.transfers[&scid][0].amount, 17);
+    }
+
+    #[test]
+    fn binary_and_unicode_values_roundtrip_across_the_storage_abi() {
+        for bytes in [
+            vec![0, 0x80, 0xff],
+            "é�\u{e000}".as_bytes().to_vec(),
+            (0..=255).collect(),
+        ] {
+            let v = Variable::from_bytes("", bytes.clone());
+            assert_eq!(v.length(), bytes.len() as i64 + 1);
+            let mut serialized = bytes.clone();
+            serialized.push(Vtype::String as u8);
+            assert_eq!(v.marshal_binary(), serialized);
+            assert_eq!(
+                Variable::unmarshal_binary(&serialized).unwrap().as_bytes(),
+                bytes
+            );
+        }
+        assert_eq!(unquote(r"\xff\u00e9"), [0xff, 0xc3, 0xa9]);
+    }
 
     #[test]
     fn tokenize_basic() {

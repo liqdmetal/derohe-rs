@@ -491,8 +491,7 @@ pub fn process_transaction_sc(
     // or the SCID (and thus the SC_META key + the state root) diverges.
     let bpp = tx.payloads.first().map(|p| p.statement.bpp()).unwrap_or(3);
     let txid = tx.get_hash(bpp);
-    let scid = txid; // install: scid = txid
-    let mut call_scid: Option<[u8; 32]> = None; // SC_CALL: the SC_ID
+    let scid;
     let incoming_value: std::collections::HashMap<[u8; 32], u64> =
         tx.payloads.iter().map(|p| (p.scid, p.burn_value)).collect();
     // signer: first ring member of the first zero-scid payload
@@ -527,6 +526,7 @@ pub fn process_transaction_sc(
     match action {
         1 => {
             // SC_INSTALL (Go rpc.SC_INSTALL = 1; SC_CALL = 0)
+            scid = txid;
             let code = match tx.scdata.get_string("SC_CODE") {
                 Some(c) => c,
                 None => return Err("no code provided".into()),
@@ -605,10 +605,7 @@ pub fn process_transaction_sc(
         }
         0 => {
             // SC_CALL (Go rpc.SC_CALL = 0)
-            let scid = tx.scdata.get_hash("SC_ID").unwrap_or([0u8; 32]);
-            // the SC_ID is the data-tree key for the call (the outer `scid`
-            // is the txid for installs) — capture it for the cache flush
-            call_scid = Some(scid);
+            scid = tx.scdata.get_hash("SC_ID").unwrap_or([0u8; 32]);
             let entry = tx
                 .scdata
                 .get_string("entrypoint")
@@ -655,12 +652,6 @@ pub fn process_transaction_sc(
         &mut w_sc_data_tree,
         &mut w_sc_tree,
     );
-    // CRITICAL: w_sc_data_tree wraps a CLONE of the cache's tree — its
-    // STORE writes must be flushed BACK into the cache so the caller sees
-    // the final SC data (the Go wrapper mutates the cache's tree in place).
-    // Keyed by the SC's id (the SC_ID for calls, the txid for installs).
-    let flush_scid = call_scid.unwrap_or(scid);
-    cache.insert(flush_scid, w_sc_data_tree.tree.clone());
     // flush the cloned meta tree's SC-meta entry back into the caller's
     // sc_meta so the caller's tree reflects the SC meta (incl. the K0 B2
     // NoSigner bit), matching Go where the wrapper wraps the caller's tree
@@ -731,28 +722,18 @@ pub fn add_complete_block(
     }
     let mut fees = 0u64;
     let mut sc_data: std::collections::HashMap<[u8; 32], Tree> = prior_sc_data.clone();
-    // the snapshot must contain the PRIOR blocks' SC data trees so SC calls
-    // can read variables installed earlier
+    // sc_data holds the prior block and all preceding transactions in this
+    // block. Its keys are raw SCIDs, including non-UTF-8 bytes. An uncached
+    // SCID starts with an empty tree.
     let mut ss = crate::sc::Snapshot {
         trees: std::collections::HashMap::new(),
     };
-    for (scid, tree) in &sc_data {
-        ss.trees
-            .insert(String::from_utf8_lossy(scid).to_string(), tree.clone());
-    }
     for tx in txs {
-        // the changed-cache must contain the prior SC data trees so token
-        // (non-zero-scid) payloads resolve their balance tree
-        let mut changed = std::collections::HashMap::new();
-        for (scid, tree) in &sc_data {
-            changed.insert(*scid, tree.clone());
-        }
-        fees += process_transaction(&mut changed, tx, balance_tree, height, true);
+        fees += process_transaction(&mut sc_data, tx, balance_tree, height, true);
         if tx.tx_type == TX_SC {
-            let mut cache = std::collections::HashMap::new();
             let blid = bl.get_hash();
             let _ = process_transaction_sc(
-                &mut cache,
+                &mut sc_data,
                 &mut ss,
                 balance_tree,
                 sc_meta,
@@ -764,18 +745,6 @@ pub fn add_complete_block(
                 k0_floor,
             )
             .map_err(|e| eprintln!("SC apply error: {e}"));
-            // capture the SC data trees (per-SCID: code + variables) so the
-            // node can serve DERO.GetSC
-            for (scid, tree) in cache {
-                if std::env::var("SC_DEBUG").is_ok() {
-                    eprintln!(
-                        "block: SC cache[{:?}] {} keys",
-                        &scid[..4],
-                        crate::graviton::tree_keys(&tree).len()
-                    );
-                }
-                sc_data.insert(scid, tree);
-            }
         }
     }
     process_miner_transaction(

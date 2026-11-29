@@ -204,7 +204,7 @@ pub fn execute_sc_function(
     // so every STORE lands in the SC data tree (key = DataKey marshal with
     // the trailing type byte, value = Variable marshal).
     for (k, v) in state.store.raw_keys.iter() {
-        let kb = k.as_bytes();
+        let kb = k.as_slice();
         if v.is_empty() {
             data_tree.tree.delete(kb);
         } else {
@@ -247,17 +247,13 @@ pub fn seed_store_from_tree(store: &mut dvm::TXStorage, data_tree: &TreeWrapper)
     // pending writes in the wrapper take precedence over the committed tree
     for (k, v) in &data_tree.entries {
         if !v.is_empty() {
-            store
-                .raw_keys
-                .insert(String::from_utf8_lossy(k).into_owned(), v.clone());
+            store.raw_keys.insert(k.clone(), v.clone());
         }
     }
     for k in tree_keys(&data_tree.tree) {
         if let Some(v) = data_tree.tree.get(&k) {
             if !v.is_empty() {
-                store
-                    .raw_keys
-                    .insert(String::from_utf8_lossy(&k).into_owned(), v);
+                store.raw_keys.insert(k, v);
             }
         }
     }
@@ -369,8 +365,6 @@ pub fn process_external(
     w_sc_data_tree: &mut TreeWrapper,
     w_sc_tree: &mut TreeWrapper,
 ) {
-    cache.insert(*scid, w_sc_data_tree.tree.clone());
-
     for (k, v) in w_sc_data_tree.entries.iter() {
         if v.is_empty() {
             w_sc_data_tree.tree.delete(k);
@@ -379,6 +373,9 @@ pub fn process_external(
         }
     }
     w_sc_data_tree.entries.clear();
+    // Transfers of the contract's own asset credit recipients in this tree.
+    // Publish the committed debits before applying those recipient credits.
+    cache.insert(*scid, w_sc_data_tree.tree.clone());
     for (k, v) in w_sc_tree.entries.iter() {
         w_sc_tree.tree.put(k, v);
     }

@@ -35,6 +35,19 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
+#[path = "node/balance_dump.rs"]
+mod balance_dump;
+#[path = "node/block_rpc.rs"]
+mod block_rpc;
+#[path = "node/checkpoint.rs"]
+mod checkpoint;
+#[path = "node/sc_rpc.rs"]
+mod sc_rpc;
+#[path = "node/sc_views.rs"]
+mod sc_views;
+#[path = "node/tx_rpc.rs"]
+mod tx_rpc;
+
 // ---------------------------------------------------------------------------
 // Chain store: in-memory blocks + persistent state trees
 // ---------------------------------------------------------------------------
@@ -56,6 +69,7 @@ struct ChainStore {
     token_trees: HashMap<[u8; 32], Tree>,
     /// per-SCID SC data trees (code + variables), maintained on SC apply
     sc_data_trees: HashMap<[u8; 32], Tree>,
+    contract_views: sc_views::ContractViews,
     height: u64,
     k0_floor: Option<u64>,
     hf4_activation_height: Option<u64>,
@@ -74,6 +88,7 @@ impl ChainStore {
             recent: VecDeque::new(),
             token_trees: HashMap::new(),
             sc_data_trees: HashMap::new(),
+            contract_views: sc_views::ContractViews::new(),
             height: 0,
             k0_floor: Some(0), // simulator: K0 active from height 0
             // Match the Go HF4 defaults: testnet development at genesis,
@@ -85,7 +100,18 @@ impl ChainStore {
     /// Persist the chain state to `dir` (trees + blocks). Called after each
     /// applied block. Format: JSON lines (robust, debuggable).
     fn save(&self, dir: &str) -> Result<(), String> {
+        checkpoint::write(std::path::Path::new(dir), |next| {
+            self.save_files(next.to_str().ok_or("invalid checkpoint path")?)
+        })
+    }
+
+    fn save_files(&self, dir: &str) -> Result<(), String> {
         use std::io::Write;
+        if !self.contract_views.is_complete() {
+            return Err(
+                "contract state incomplete; sync full block bodies into a fresh directory".into(),
+            );
+        }
         std::fs::create_dir_all(dir).map_err(|e| format!("mkdir: {e}"))?;
         // balance + sc_meta trees
         let mut f = std::fs::File::create(format!("{dir}/balance.jsonl"))
@@ -133,10 +159,13 @@ impl ChainStore {
                     "blob": hex::encode(blk.serialize(false)),
                     "txids": tids,
                     "raws": raws,
+                    "roothash": self.roothashes.get(bi).map(hex::encode),
                 })
             )
             .map_err(|e| format!("write block: {e}"))?;
         }
+        balance_dump::save(self, std::path::Path::new(dir))?;
+        self.contract_views.save(std::path::Path::new(dir))?;
         // height
         std::fs::write(format!("{dir}/height"), self.height.to_string())
             .map_err(|e| format!("write height: {e}"))?;
@@ -185,11 +214,17 @@ impl ChainStore {
     /// blocks loaded, or 0 if nothing is there.
     fn load(&mut self, dir: &str) -> Result<u64, String> {
         use std::io::BufRead;
+        let path = checkpoint::active(std::path::Path::new(dir))?;
+        let selected = path != std::path::Path::new(dir);
+        let dir = path.to_str().ok_or("invalid checkpoint path")?;
         let bpath = format!("{dir}/balance.jsonl");
         let mpath = format!("{dir}/sc_meta.jsonl");
         let blpath = format!("{dir}/blocks.jsonl");
         let hpath = format!("{dir}/height");
         if !std::path::Path::new(&bpath).exists() {
+            if selected {
+                return Err("missing selected checkpoint".into());
+            }
             return Ok(0);
         }
         // trees
@@ -202,8 +237,8 @@ impl ChainStore {
                 }
                 let v: serde_json::Value =
                     serde_json::from_str(&line).map_err(|e| format!("json: {e}"))?;
-                let k = hex_decode(v["k"].as_str().unwrap_or(""))?;
-                let val = hex_decode(v["v"].as_str().unwrap_or(""))?;
+                let k = hex_decode(v["k"].as_str().ok_or("missing checkpoint tree key")?)?;
+                let val = hex_decode(v["v"].as_str().ok_or("missing checkpoint tree value")?)?;
                 tree.put(&k, &val);
             }
         }
@@ -218,50 +253,120 @@ impl ChainStore {
                 serde_json::from_str(&line).map_err(|e| format!("json: {e}"))?;
             let blob = hex_decode(v["blob"].as_str().unwrap_or(""))?;
             let blk = Block::deserialize(&blob).map_err(|e| format!("block deser: {e}"))?;
-            let tids: Vec<[u8; 32]> = v["txids"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| hex_decode(x.as_str().unwrap_or("")).ok())
-                        .filter_map(|b| b.try_into().ok())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let raws: Vec<Vec<u8>> = v["raws"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| hex_decode(x.as_str().unwrap_or("")).ok())
-                        .collect()
-                })
-                .unwrap_or_default();
-            // decode the txs from the raw blobs for verification use
-            let txs: Vec<Transaction> = raws
+            let strings = |name: &str| -> Result<Vec<String>, String> {
+                serde_json::from_value(v[name].clone())
+                    .map_err(|_| format!("invalid checkpoint {name}"))
+            };
+            let tids = strings("txids")?
                 .iter()
-                .filter_map(|r| {
-                    Transaction::deserialize(r, 2)
-                        .or_else(|_| Transaction::deserialize(r, 3))
-                        .ok()
+                .map(|s| {
+                    hex_decode(s)?
+                        .try_into()
+                        .map_err(|_| "invalid transaction ID length".to_owned())
                 })
-                .collect();
+                .collect::<Result<Vec<[u8; 32]>, String>>()?;
+            let raws = strings("raws")?
+                .iter()
+                .map(|s| hex_decode(s))
+                .collect::<Result<Vec<_>, _>>()?;
+            if tids != blk.tx_hashes || raws.len() != tids.len() {
+                return Err("checkpoint transaction list differs from canonical block".into());
+            }
+            sc_sync::verify_body_commitment(&blk, &raws)?;
+            let txs = raws
+                .iter()
+                .zip(&tids)
+                .map(|(raw, hash)| {
+                    let tx = Transaction::deserialize(raw, 3).or_else(|err| {
+                        if self.hf4_activation_height == Some(0) {
+                            Transaction::deserialize_skip_proofs(raw)
+                        } else {
+                            Err(err)
+                        }
+                    })?;
+                    if tx.version != 1 {
+                        return Err("unsupported checkpoint transaction version".into());
+                    }
+                    let bpp = tx.payloads.first().map(|p| p.statement.bpp()).unwrap_or(3);
+                    let core = tx.serialize_core_statement(bpp);
+                    if !raw.starts_with(&core) || dero_crypto::keccak::keccak256(&core) != *hash {
+                        return Err("checkpoint transaction body differs from block ID".into());
+                    }
+                    Ok(tx)
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let root = match v["roothash"].as_str() {
+                Some(s) => hex_decode(s)?
+                    .try_into()
+                    .map_err(|_| "invalid checkpoint state root")?,
+                None => [0; 32], // older chain checkpoints omit per-block roots
+            };
+            self.roothashes.push(root);
             self.blocks.push((blk, txs));
             self.txids.push(tids);
             self.raw_txs.push(raws);
         }
         self.height = std::fs::read_to_string(&hpath)
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(0);
+            .map_err(|e| e.to_string())?
+            .trim()
+            .parse()
+            .map_err(|_| "invalid checkpoint height")?;
+        if self
+            .blocks
+            .last()
+            .map_or(self.height != 0, |(block, _)| block.height != self.height)
+        {
+            return Err("checkpoint tip differs from saved height".into());
+        }
+        let dir = std::path::Path::new(dir);
+        if dir.join("contract-views.json").exists() {
+            self.sc_data_trees = self.contract_views.restore(dir, &self.blocks)?;
+            for key in dero_crypto::graviton::tree_keys(&self.sc_meta) {
+                let Some(meta) = self.sc_meta.get(&key) else {
+                    continue;
+                };
+                if key.len() == 32 && meta.len() == 33 && meta[1..] != [0; 32] {
+                    let id: [u8; 32] = key.as_slice().try_into().unwrap();
+                    if self
+                        .sc_data_trees
+                        .get(&id)
+                        .is_none_or(|tree| tree.hash() != meta[1..])
+                    {
+                        return Err("checkpoint contract data differs from the tip metadata".into());
+                    }
+                }
+            }
+            if self
+                .roothashes
+                .last()
+                .is_some_and(|r| *r != [0; 32] && *r != self.roothash())
+            {
+                return Err("checkpoint account or contract metadata root differs from tip".into());
+            }
+            self.token_trees = self.sc_data_trees.clone();
+        } else if selected {
+            return Err("missing selected contract checkpoint".into());
+        } else if !dero_crypto::graviton::tree_keys(&self.sc_meta).is_empty() {
+            return Err("legacy checkpoint has contract metadata without contract data; resync using a fresh --data-dir".into());
+        }
+        self.genesis_snapshot = balance_dump::load(self, dir)?;
         self.snapshot();
         Ok(self.blocks.len() as u64)
     }
 
     /// Snapshot the current state (called after every applied block).
     fn snapshot(&mut self) {
+        if let Some((block, _)) = self.blocks.last() {
+            self.contract_views.record(
+                (self.blocks.len() - 1) as u64,
+                block.get_hash(),
+                &self.sc_data_trees,
+            );
+        }
         let rh = self.roothash();
         self.recent
             .push_back((self.height, rh, self.balance.clone(), self.sc_meta.clone()));
-        while self.recent.len() > 64 {
+        while self.recent.len() > sc_views::WINDOW {
             self.recent.pop_front();
         }
     }
@@ -427,264 +532,25 @@ fn peer_url_host(peer: &str) -> String {
 // Sync: pull blocks from the peer, verify + apply
 // ---------------------------------------------------------------------------
 
+#[path = "node/sc_sync.rs"]
+mod sc_sync;
+
 fn sync_from_peer(
     store: &mut ChainStore,
     peer: &str,
     simulator: bool,
     max_sync: u64,
 ) -> Result<u64, String> {
-    let info = rpc_call(peer, "DERO.GetInfo", serde_json::json!({}))?;
-    let peer_height = info["height"].as_u64().unwrap_or(0);
-    let cap = if max_sync > 0 {
-        (store.height + max_sync).min(peer_height)
-    } else {
-        peer_height
-    };
-    let mut applied = 0u64;
-    // seed from genesis (height 0 = premine state via DumpBalances)
-    if store.blocks.is_empty() {
-        seed_genesis(store, peer)?;
-        // snapshot the SEEDED genesis state so we can serve height-0 state
-        // to peer sync (peer re-applies h1..hN on top of exactly this)
-        let pre_balance = store.balance.clone();
-        let pre_meta = store.sc_meta.clone();
-        let pre_b: Vec<(Vec<u8>, Vec<u8>)> = dero_crypto::graviton::tree_keys(&pre_balance)
-            .iter()
-            .filter_map(|k| pre_balance.get(k).map(|v| (k.clone(), v)))
-            .collect();
-        let pre_m: Vec<(Vec<u8>, Vec<u8>)> = dero_crypto::graviton::tree_keys(&pre_meta)
-            .iter()
-            .filter_map(|k| pre_meta.get(k).map(|v| (k.clone(), v)))
-            .collect();
-        store.genesis_snapshot = Some((pre_b, pre_m));
-        // also store the genesis block so h1's tip reference resolves
-        let g = rpc_call(peer, "DERO.GetBlock", serde_json::json!({"height": 0}))?;
-        let gblob = hex_decode(g["blob"].as_str().ok_or("no genesis blob")?)?;
-        let gblock = Block::deserialize(&gblob)?;
-        store.blocks.push((gblock, Vec::new()));
-        store.roothashes.push(store.roothash());
-        store.txids.push(Vec::new());
-        store.raw_txs.push(Vec::new());
-    }
-    for h in (store.height + 1)..=cap {
-        // retry with backoff: public nodes rate-limit bursts
-        let mut blk = Err("initial".to_string());
-        for attempt in 0..3 {
-            match rpc_call(peer, "DERO.GetBlock", serde_json::json!({"height": h})) {
-                Ok(v) => {
-                    blk = Ok(v);
-                    break;
-                }
-                Err(e) => {
-                    blk = Err(e);
-                    std::thread::sleep(std::time::Duration::from_millis(500 * (attempt + 1)));
-                }
+    sc_sync::sync(store, simulator, max_sync, &mut |method, params| {
+        let attempts = if method == "DERO.GetBlock" { 3 } else { 1 };
+        for attempt in 1..attempts {
+            if let Ok(reply) = rpc_call(peer, method, params.clone()) {
+                return Ok(reply);
             }
+            std::thread::sleep(std::time::Duration::from_millis(500 * attempt));
         }
-        let blk = blk.map_err(|e| format!("h{h}: {e}"))?;
-        let blob = blk["blob"].as_str().ok_or("no blob")?;
-        let bj: serde_json::Value = serde_json::from_str(blk["json"].as_str().ok_or("no json")?)
-            .map_err(|e| format!("json: {e}"))?;
-        let chain_rh = bj["roothash"].as_str().unwrap_or("").to_string();
-        let raw = hex_decode(blob)?;
-        let block = Block::deserialize(&raw)?;
-        // REORG: if the new block's tips don't include our current tip, the
-        // chains diverged — the reference pops + re-syncs. We re-sync from
-        // genesis (simpler, correct): reset the store and re-apply.
-        if h > 1 && !store.blocks.is_empty() {
-            let our_tip = store
-                .blocks
-                .last()
-                .map(|(b, _)| b.get_hash())
-                .unwrap_or([0u8; 32]);
-            let agrees = block.tips.iter().any(|t| *t == our_tip);
-            if !agrees {
-                println!("reorg: tip mismatch at h{h} — resetting to genesis and re-syncing");
-                store.blocks.clear();
-                store.txids.clear();
-                store.raw_txs.clear();
-                store.roothashes.clear();
-                store.balance = Tree::new("BALANCE_TREE");
-                store.sc_meta = Tree::new("SC_META");
-                store.sc_data_trees.clear();
-                store.genesis_snapshot = None;
-                store.recent.clear();
-                store.height = 0;
-                seed_genesis(store, peer)?;
-                let pre_balance = store.balance.clone();
-                let pre_meta = store.sc_meta.clone();
-                let pre_b: Vec<(Vec<u8>, Vec<u8>)> = dero_crypto::graviton::tree_keys(&pre_balance)
-                    .iter()
-                    .filter_map(|k| pre_balance.get(k).map(|v| (k.clone(), v)))
-                    .collect();
-                let pre_m: Vec<(Vec<u8>, Vec<u8>)> = dero_crypto::graviton::tree_keys(&pre_meta)
-                    .iter()
-                    .filter_map(|k| pre_meta.get(k).map(|v| (k.clone(), v)))
-                    .collect();
-                store.genesis_snapshot = Some((pre_b, pre_m));
-                let g = rpc_call(peer, "DERO.GetBlock", serde_json::json!({"height": 0}))?;
-                let gblob = hex_decode(g["blob"].as_str().ok_or("no genesis blob")?)?;
-                let gblock = Block::deserialize(&gblob)?;
-                store.blocks.push((gblock, Vec::new()));
-                store.roothashes.push(store.roothash());
-                store.txids.push(Vec::new());
-                store.raw_txs.push(Vec::new());
-                store.snapshot();
-            }
-        }
-        // fetch tx blobs (RAW — keep original bytes + chain txids so the
-        // hash matches the block header even if a proof fails lenient parse)
-        let mut txs = Vec::new();
-        let mut raw_txs = Vec::new();
-        let mut block_txids = Vec::new();
-        if let Some(txhs) = bj["tx_hashes"].as_array() {
-            for th in txhs {
-                let th = th.as_str().unwrap_or("");
-                let mut thb = [0u8; 32];
-                if let Ok(t) = hex_decode(th) {
-                    if t.len() == 32 {
-                        thb.copy_from_slice(&t);
-                    }
-                }
-                block_txids.push(thb);
-                let t = rpc_call(
-                    peer,
-                    "DERO.GetTransaction",
-                    serde_json::json!({"txs_hashes": [th]}),
-                )?;
-                if let Some(txs_arr) = t["txs"].as_array() {
-                    for txj in txs_arr {
-                        // public nodes often don't serve non-miner tx blobs —
-                        // tolerate (the block's roothash is still verified)
-                        let tb = match txj["blob"].as_str() {
-                            Some(b) => b,
-                            None => continue,
-                        };
-                        let raw_tx = hex_decode(tb)?;
-                        // the txid from the chain header must match the blob
-                        let tx = tx_deserialize_lenient(&raw_tx, simulator)
-                            .map_err(|e| format!("h{h} tx {th}: {e}"))?;
-                        // verify the blob's hash matches the chain's txid
-                        // (strict in mainnet; in simulator the chain may
-                        // contain lax txs whose re-serialize diverges)
-                        let bpp = tx.payloads.first().map(|p| p.statement.bpp()).unwrap_or(3);
-                        let computed = hex::encode(tx.get_hash(bpp));
-                        if computed != th.to_lowercase() {
-                            if simulator {
-                                // lax tx: accept (the simnode mined it
-                                // without verification)
-                                eprintln!("h{h}: lax tx {th} hash diverges (simulator accept)");
-                            } else {
-                                return Err(format!(
-                                    "h{h}: tx hash mismatch computed={computed} chain={th}"
-                                ));
-                            }
-                        }
-                        txs.push(tx);
-                        raw_txs.push(raw_tx);
-                    }
-                }
-            }
-        }
-        // verify structure: height continuity + tips reference known blocks
-        if block.height != h {
-            return Err(format!("h{h}: block height mismatch {}", block.height));
-        }
-        for tip in &block.tips {
-            let known = store.blocks.iter().any(|(b, _)| &b.get_hash() == tip);
-            if !known {
-                return Err(format!("h{h}: unknown tip {:?}", &tip[..8]));
-            }
-        }
-        // apply state
-        let (_, b_root, m_root, sc_data) = chain::add_complete_block(
-            &mut store.balance,
-            &mut store.sc_meta,
-            &block,
-            &txs,
-            h,
-            h == 0,
-            store.k0_floor,
-            store.hf4_activation_height,
-            &store.sc_data_trees,
-        )
-        .map_err(|e| format!("h{h}: {e}"))?;
-        for (scid, tree) in sc_data {
-            store.sc_data_trees.insert(scid, tree);
-        }
-        let xor = {
-            let mut out = [0u8; 32];
-            for i in 0..32 {
-                out[i] = b_root[i] ^ m_root[i];
-            }
-            out
-        };
-        let computed = hex::encode(xor);
-        if !chain_rh.is_empty() && computed != chain_rh {
-            return Err(format!(
-                "h{h}: roothash mismatch computed={computed} chain={chain_rh}"
-            ));
-        }
-        store.blocks.push((block, txs));
-        store.roothashes.push(xor);
-        store.txids.push(block_txids);
-        store.raw_txs.push(raw_txs);
-        store.height = h;
-        store.snapshot();
-        applied += 1;
-    }
-    Ok(applied)
-}
-fn seed_genesis(store: &mut ChainStore, peer: &str) -> Result<(), String> {
-    // try DumpBalances first (the simnode serves it; it carries the exact
-    // premine distribution incl. testnet dummy accounts)
-    match rpc_call(peer, "DERO.DumpBalances", serde_json::json!({"height": 0})) {
-        Ok(d) => {
-            if let Some(entries) = d["entries"].as_array() {
-                if !entries.is_empty() {
-                    for e in entries {
-                        let key = hex_decode(e["key"].as_str().ok_or("no key")?)?;
-                        let val = hex_decode(e["value"].as_str().ok_or("no val")?)?;
-                        store.balance.put(&key, &val);
-                    }
-                }
-            }
-            if let Some(mes) = d["meta_entries"].as_array() {
-                for e in mes {
-                    let key = hex_decode(e["key"].as_str().ok_or("no key")?)?;
-                    let val = hex_decode(e["value"].as_str().ok_or("no val")?)?;
-                    store.sc_meta.put(&key, &val);
-                }
-            }
-            store.snapshot();
-            return Ok(());
-        }
-        Err(_) => {
-            // real daemons don't serve DumpBalances — fall back to the
-            // genesis block's miner-tx premine
-        }
-    }
-    let g = rpc_call(peer, "DERO.GetBlock", serde_json::json!({"height": 0}))?;
-    let gblob = hex_decode(g["blob"].as_str().ok_or("no genesis blob")?)?;
-    let gblock = Block::deserialize(&gblob)?;
-    let txs = Vec::new();
-    let genesis = true;
-    let k0 = store.k0_floor;
-    let hf4_activation_height = store.hf4_activation_height;
-    chain::add_complete_block(
-        &mut store.balance,
-        &mut store.sc_meta,
-        &gblock,
-        &txs,
-        0,
-        genesis,
-        k0,
-        hf4_activation_height,
-        &store.sc_data_trees,
-    )
-    .map_err(|e| format!("genesis apply: {e}"))?;
-    store.snapshot();
-    Ok(())
+        rpc_call(peer, method, params)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1092,15 +958,7 @@ fn handle_rpc(
                 return json_err_id(-32000, "tx already in pool", id);
             }
         }
-        "DERO.GetInfo" => serde_json::json!({
-            "height": st.height,
-            "tips": 1,
-            "roothash": hex::encode(st.roothash()),
-            "network": "simulator",
-            "status": "OK",
-            "testnet": true,
-            "top_block_hash": st.blocks.last().map(|(b, _)| hex::encode(b.get_hash())).unwrap_or_else(|| hex::encode([0u8; 32])),
-        }),
+        "DERO.GetInfo" | "get_info" | "getinfo" => block_rpc::info(&st, miner.simulator),
         "DERO.GetEncryptedBalance" => {
             // {address, scid, topoheight} -> the NonceBalance serialization
             // from the node's own balance tree (pointer = blake2s(addr)[:3])
@@ -1150,229 +1008,34 @@ fn handle_rpc(
                 .collect();
             serde_json::json!({"addresses": keys})
         }
-        "DERO.GetBlock" => {
-            let h = params["height"].as_i64().unwrap_or(0);
-            if h < 0 || h as u64 > st.height {
-                return json_err_id(-32000, "block not found", id);
+        "DERO.GetBlock"
+        | "getblock"
+        | "DERO.GetBlockHeaderByTopoHeight"
+        | "getblockheaderbytopoheight" => {
+            let header_only = matches!(
+                method.as_str(),
+                "DERO.GetBlockHeaderByTopoHeight" | "getblockheaderbytopoheight"
+            );
+            match block_rpc::read(&st, &params, header_only) {
+                Ok(result) => result,
+                Err((code, message)) => return json_err_id(code, message, id),
             }
-            let (blk, txs) = &st.blocks[h as usize];
-            let mut tx_hashes = Vec::new();
-            for t in txs {
-                tx_hashes.push(hex::encode(t.get_hash(3)));
-            }
-            // serve the ORIGINAL chain txids (the lenient parse may have
-            // changed re-serialized hashes)
-            if let Some(tids) = st.txids.get(h as usize) {
-                tx_hashes = tids.iter().map(|t| hex::encode(t)).collect();
-            }
-            serde_json::json!({
-                "blob": hex::encode(blk.serialize(false)),
-                "json": serde_json::json!({
-                    "height": blk.height,
-                    "blid": hex::encode(blk.get_hash()),
-                    "roothash": hex::encode(st.roothashes.get(h as usize).copied().unwrap_or([0u8; 32])),
-                    "tx_hashes": tx_hashes,
-                }).to_string(),
-                "merkle_hash": hex::encode(st.roothashes.get(h as usize).copied().unwrap_or([0u8; 32])),
-            })
         }
-        "DERO.GetTransaction" => {
-            let th = params["txs_hashes"][0].as_str().unwrap_or("");
-            let txh = hex_decode(th).unwrap_or_default();
-            let mut found = serde_json::Value::Null;
-            // search by the ORIGINAL chain txids (index-aligned with txs),
-            // serving the RAW blob (byte-identical to the chain) + the
-            // EXPANDED ring (reference Tx_Related_Info.Ring)
-            for (bi, (blk, txs)) in st.blocks.iter().enumerate() {
-                let _ = blk;
-                if let Some(tids) = st.txids.get(bi) {
-                    for (ti, tid) in tids.iter().enumerate() {
-                        if tid.as_slice() == txh.as_slice() {
-                            if let Some(raws) = st.raw_txs.get(bi) {
-                                if let Some(raw) = raws.get(ti) {
-                                    let mut info = serde_json::json!({
-                                        "blob": hex::encode(raw),
-                                        "tx_hash": hex::encode(tid),
-                                        "block_height": bi as i64,
-                                        "in_pool": false,
-                                        "valid_block": st.blocks.get(bi).map(|(b, _)| hex::encode(b.get_hash())).unwrap_or_default(),
-                                    });
-                                    // expand the ring: pointers -> keys via
-                                    // the balance tree -> bech32 addresses
-                                    if let Some(tx) = txs.get(ti) {
-                                        let mut ring: Vec<Vec<String>> = Vec::new();
-                                        for p in &tx.payloads {
-                                            let stmt = &p.statement;
-                                            let bpp = stmt.bpp() as usize;
-                                            let n = if bpp == 0 {
-                                                0
-                                            } else {
-                                                stmt.pointers.len() / bpp
-                                            };
-                                            let mut members = Vec::new();
-                                            for i in 0..n {
-                                                let ptr = &stmt.pointers[i * bpp..(i + 1) * bpp];
-                                                if let Some((k, _v)) =
-                                                    st.balance.get_key_value_from_hash(ptr)
-                                                {
-                                                    if let Ok(a) =
-                                                        dero_crypto::rpc_addr::compressed_to_address(
-                                                            &k,
-                                                        )
-                                                    {
-                                                        members.push(a);
-                                                    }
-                                                }
-                                            }
-                                            ring.push(members);
-                                        }
-                                        info["ring"] = serde_json::json!(ring);
-                                    }
-                                    found = serde_json::json!([info]);
-                                }
-                            }
-                        }
-                    }
-                }
+        "DERO.GetTransaction" | "gettransactions" => {
+            match tx_rpc::get(&st, &mempool.lock().unwrap(), &params, miner.simulator) {
+                Ok(result) => result,
+                Err((code, message)) => return json_err_id(code, message, id),
             }
-            if found.is_null() {
-                // also check the mempool — serve the ORIGINAL raw blob (the
-                // re-serialized form can differ in bpp for wallet txs)
-                let mp = mempool.lock().unwrap();
-                if let Some(raw) = mp.raw.get(&txh.as_slice().try_into().unwrap_or([0u8; 32])) {
-                    found = serde_json::json!([{"blob": hex::encode(raw)}]);
-                } else {
-                    for (h, t) in &mp.txs {
-                        if h.as_slice() == txh.as_slice() {
-                            found = serde_json::json!([{"blob": hex::encode(t.serialize(3))}]);
-                        }
-                    }
-                }
-            }
-            serde_json::json!({"txs": found})
         }
-        "DERO.GetSC" => {
-            // {scid, code, variables} -> the SC's code + variables from the
-            // node's per-SCID data trees (reference GetSC_Result shape)
-            let scid_hex = params["scid"].as_str().unwrap_or("");
-            let scid_b = match hex_decode(scid_hex.trim_start_matches("0x")) {
-                Ok(b) if b.len() == 32 => b,
-                _ => return json_err_id(-32000, "bad scid", id),
-            };
-            let mut scid = [0u8; 32];
-            scid.copy_from_slice(&scid_b);
-            let tree = st.sc_data_trees.get(&scid).cloned();
-            let want_code = params["code"].as_bool().unwrap_or(false);
-            let want_vars = params["variables"].as_bool().unwrap_or(false);
-            let mut out = serde_json::json!({"status": "OK", "scid": scid_hex, "balance": 0});
-            if let Some(t) = tree {
-                if want_code {
-                    let code_key = dero_crypto::sc::sc_code_key();
-                    if let Some(v) = t.get(&code_key) {
-                        // Variable unmarshal -> string code
-                        if let Ok(var) = dero_crypto::dvm::Variable::unmarshal_binary(&v) {
-                            out["code"] = serde_json::json!(var.value_string);
-                        }
-                    }
-                }
-                if want_vars {
-                    let mut stringkeys = serde_json::Map::new();
-                    let uint64keys = serde_json::Map::new();
-                    for k in dero_crypto::graviton::tree_keys(&t) {
-                        if k == dero_crypto::sc::sc_code_key() {
-                            continue;
-                        }
-                        if let Some(v) = t.get(&k) {
-                            if let Ok(var) = dero_crypto::dvm::Variable::unmarshal_binary(&v) {
-                                match var.vtype {
-                                    dero_crypto::dvm::Vtype::String => {
-                                        stringkeys.insert(
-                                            hex::encode(&k),
-                                            serde_json::json!(var.value_string),
-                                        );
-                                    }
-                                    dero_crypto::dvm::Vtype::Uint64 => {
-                                        stringkeys.insert(
-                                            hex::encode(&k),
-                                            serde_json::json!(var.value_uint64),
-                                        );
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                    out["stringkeys"] = serde_json::Value::Object(stringkeys);
-                    out["uint64keys"] = serde_json::Value::Object(uint64keys);
-                }
-            } else {
-                out["status"] = serde_json::json!("SC not installed");
-            }
-            out
-        }
+        "DERO.GetSC" | "getsc" => match sc_rpc::get_sc(&st, &params) {
+            Ok(value) => value,
+            Err(error) => return json_err_id(-32000, &error, id),
+        },
         "DERO.GetStateRoot" => serde_json::json!({"roothash": hex::encode(st.roothash())}),
-        "DERO.DumpBalances" => {
-            let want_h = params["height"].as_u64().unwrap_or(0);
-            let mut entries: Vec<serde_json::Value> = Vec::new();
-            let mut meta: Vec<serde_json::Value> = Vec::new();
-            let (b_root, m_root) = if want_h == 0 {
-                // serve the genesis-state snapshot (pre-block trees + seed)
-                if let Some((b, m)) = &st.genesis_snapshot {
-                    for (k, v) in b {
-                        entries.push(
-                            serde_json::json!({"key": hex::encode(k), "value": hex::encode(v)}),
-                        );
-                    }
-                    for (k, v) in m {
-                        meta.push(
-                            serde_json::json!({"key": hex::encode(k), "value": hex::encode(v)}),
-                        );
-                    }
-                    (
-                        hex::encode(st.roothashes.first().copied().unwrap_or([0u8; 32])),
-                        String::new(),
-                    )
-                } else {
-                    // no snapshot: fall back to live (already seeded) state
-                    for k in dero_crypto::graviton::tree_keys(&st.balance) {
-                        if let Some(v) = st.balance.get(&k) {
-                            entries.push(serde_json::json!({"key": hex::encode(&k), "value": hex::encode(&v)}));
-                        }
-                    }
-                    for k in dero_crypto::graviton::tree_keys(&st.sc_meta) {
-                        if let Some(v) = st.sc_meta.get(&k) {
-                            meta.push(serde_json::json!({"key": hex::encode(&k), "value": hex::encode(&v)}));
-                        }
-                    }
-                    (
-                        hex::encode(st.balance.hash()),
-                        hex::encode(st.sc_meta.hash()),
-                    )
-                }
-            } else {
-                // non-zero height: serve the live (current) trees
-                for k in dero_crypto::graviton::tree_keys(&st.balance) {
-                    if let Some(v) = st.balance.get(&k) {
-                        entries.push(
-                            serde_json::json!({"key": hex::encode(&k), "value": hex::encode(&v)}),
-                        );
-                    }
-                }
-                for k in dero_crypto::graviton::tree_keys(&st.sc_meta) {
-                    if let Some(v) = st.sc_meta.get(&k) {
-                        meta.push(
-                            serde_json::json!({"key": hex::encode(&k), "value": hex::encode(&v)}),
-                        );
-                    }
-                }
-                (
-                    hex::encode(st.balance.hash()),
-                    hex::encode(st.sc_meta.hash()),
-                )
-            };
-            serde_json::json!({"entries": entries, "root": b_root,
-                "meta_root": m_root, "meta_entries": meta})
-        }
+        "DERO.DumpBalances" => match balance_dump::get(&st, &params) {
+            Ok(snapshot) => snapshot,
+            Err(error) => return json_err_id(-32000, &error, id),
+        },
         "DERO.SubmitTX" => {
             // accept both {"blob": "hex"} and {"txs": [{"tx": "hex"}]}
             let blob_hex = params["blob"]
@@ -1689,6 +1352,23 @@ fn p2p_sync_from(
     local_lp: u32,
 ) -> Result<u64, String> {
     use dero_crypto::p2p::{cbor, read_frame, write_frame};
+    if !simulator || !store.contract_views.is_complete() || store.blocks.is_empty() {
+        return Err("P2P empty-block sync requires an initialized simulator chain; use HTTP sync for full replay".into());
+    }
+
+    fn reply(stream: &mut TcpStream, seq: u64) -> Result<serde_json::Value, String> {
+        let header = read_frame(stream).map_err(|e| format!("p2p read header: {e}"))?;
+        let header = dero_crypto::p2p::decode_map(&header);
+        if header["S"].as_u64() != Some(seq)
+            || header.get("E").is_some_and(|v| v.as_str() != Some(""))
+            || header.get("M").is_some_and(|v| v.as_str() != Some(""))
+        {
+            return Err("unexpected P2P response; use HTTP sync for full replay".into());
+        }
+        let body = read_frame(stream).map_err(|e| format!("p2p read body: {e}"))?;
+        Ok(dero_crypto::p2p::decode_map(&body))
+    }
+
     let mut s = TcpStream::connect(addr).map_err(|e| format!("p2p connect {addr}: {e}"))?;
     s.set_read_timeout(Some(std::time::Duration::from_secs(60)))
         .ok();
@@ -1701,8 +1381,7 @@ fn p2p_sync_from(
         .map_err(|e| format!("p2p write: {e}"))?;
     write_frame(&mut s, &hs).map_err(|e| format!("p2p write: {e}"))?;
     // read the handshake response (header + object)
-    let _hdr = read_frame(&mut s).map_err(|e| format!("p2p read hdr: {e}"))?;
-    let _resp = read_frame(&mut s).map_err(|e| format!("p2p read: {e}"))?;
+    reply(&mut s, 0)?;
     // Peer.Chain request: TWO frames — header {M,S,E} then object.
     // The COMMON struct carries the full Common_Struct (the reference's
     // fxamacker marshals ALL fields — even zero-valued).
@@ -1715,46 +1394,27 @@ fn p2p_sync_from(
     common.extend_from_slice(&cbor::kv("STATE", &state));
     common.extend_from_slice(&cbor::kv("HF", &cbor::uint(0)));
     body.extend_from_slice(&cbor::kv("COMMON", &common));
-    body.extend_from_slice(&cbor::kv("BLIST", &cbor::array(0)));
-    body.extend_from_slice(&cbor::kv("TOPO", &cbor::array(0)));
+    // Native Peer.Chain requires paired hashes/slots, ending with genesis.
+    let tip = store.blocks.len() - 1;
+    let mut anchors = vec![tip];
+    if tip != 0 {
+        anchors.push(0);
+    }
+    let mut hashes = cbor::array(anchors.len());
+    let mut slots = cbor::array(anchors.len());
+    for slot in anchors {
+        hashes.extend_from_slice(&cbor::bytes(&store.blocks[slot].0.get_hash()));
+        slots.extend_from_slice(&cbor::uint(slot as u64));
+    }
+    body.extend_from_slice(&cbor::kv("BLIST", &hashes));
+    body.extend_from_slice(&cbor::kv("TOPO", &slots));
     write_frame(&mut s, &cbor::header("Peer.Chain", 1, ""))
         .map_err(|e| format!("p2p write: {e}"))?;
     write_frame(&mut s, &body).map_err(|e| format!("p2p write: {e}"))?;
-    // response: header frame then object frame
-    let _hdr = read_frame(&mut s).map_err(|e| format!("p2p read hdr: {e}"))?;
-    let resp = read_frame(&mut s).map_err(|e| format!("p2p read: {e}"))?;
-    let v = dero_crypto::p2p::decode_map(&resp);
-    let blist = v
-        .get("BLIST")
-        .and_then(|b| b.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let start_h = v.get("SH").and_then(|s| s.as_i64()).unwrap_or(0).max(0) as u64;
-    println!(
-        "p2p chain resp: SH={start_h} blist_len={} keys={:?}",
-        blist.len(),
-        v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>())
-    );
-    if blist.is_empty() {
-        return Ok(0);
-    }
-    // the LAST entry is genesis (reference appends it); skip it for bodies
-    let want: Vec<Vec<u8>> = blist
-        .iter()
-        .filter_map(|h| h.as_str().map(|x| hex_decode(x).unwrap_or_default()))
-        .collect();
-    // fetch each block body via Peer.GetObject, skipping already-applied
-    let mut applied = 0u64;
-    let mut h = start_h;
-    for hb in &want {
-        // skip blocks we already have (the peer's window overlaps ours)
-        let known = store
-            .blocks
-            .iter()
-            .any(|(b, _)| b.get_hash().as_slice() == hb.as_slice());
-        if known {
-            continue;
-        }
+    let chain = reply(&mut s, 1)?;
+    let want = sc_sync::p2p_extensions(store, &chain)?;
+    let mut applied = 0;
+    for (index, hb) in want.iter().enumerate() {
         let mut body = cbor::map(2);
         let mut common = cbor::map(5);
         common.extend_from_slice(&cbor::kv("HEIGHT", &cbor::int(0)));
@@ -1766,72 +1426,13 @@ fn p2p_sync_from(
         let mut bl = cbor::array(1);
         bl.extend_from_slice(&cbor::bytes(hb));
         body.extend_from_slice(&cbor::kv("BLIST", &bl));
-        write_frame(&mut s, &cbor::header("Peer.GetObject", 2, ""))
+        let seq = 2 + index as u64;
+        write_frame(&mut s, &cbor::header("Peer.GetObject", seq, ""))
             .map_err(|e| format!("p2p write: {e}"))?;
         write_frame(&mut s, &body).map_err(|e| format!("p2p write: {e}"))?;
-        let _hdr = read_frame(&mut s).map_err(|e| format!("p2p read hdr: {e}"))?;
-        let resp = read_frame(&mut s).map_err(|e| format!("p2p read: {e}"))?;
-        let v = dero_crypto::p2p::decode_map(&resp);
-        let blobs = v
-            .get("CBLOCKS")
-            .and_then(|b| b.as_array())
-            .cloned()
-            .unwrap_or_default();
-        for blb in &blobs {
-            let raw = match blb.as_str().map(hex_decode) {
-                Some(Ok(r)) => r,
-                _ => continue,
-            };
-            let block = match Block::deserialize(&raw) {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
-            // apply (verify structure + state transition)
-            let txs = Vec::new(); // bodies carry miner tx only in our subset
-            let genesis = block.height == 0;
-            let k0 = store.k0_floor;
-            let hf4_activation_height = store.hf4_activation_height;
-            let ChainStore {
-                balance, sc_meta, ..
-            } = store;
-            match chain::add_complete_block(
-                balance,
-                sc_meta,
-                &block,
-                &txs,
-                block.height,
-                genesis,
-                k0,
-                hf4_activation_height,
-                &store.sc_data_trees,
-            ) {
-                Ok((_, _, _, sc_data)) => {
-                    for (scid, tree) in sc_data {
-                        store.sc_data_trees.insert(scid, tree);
-                    }
-                    store.blocks.push((block.clone(), txs));
-                    store.txids.push(Vec::new());
-                    store.raw_txs.push(Vec::new());
-                    store.height = block.height;
-                    store.snapshot();
-                    applied += 1;
-                }
-                Err(e) => {
-                    if simulator {
-                        // lax accept (reference simulator behaviour)
-                        store.blocks.push((block.clone(), txs));
-                        store.txids.push(Vec::new());
-                        store.raw_txs.push(Vec::new());
-                        store.height = block.height;
-                        store.snapshot();
-                        applied += 1;
-                    } else {
-                        return Err(format!("p2p apply h{h}: {e}"));
-                    }
-                }
-            }
-            h += 1;
-        }
+        let object = reply(&mut s, seq)?;
+        sc_sync::apply_p2p_empty(store, *hb, &object)?;
+        applied += 1;
     }
     Ok(applied)
 }
@@ -1944,16 +1545,6 @@ fn serve(
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
-
-fn tx_deserialize_lenient(blob: &[u8], simulator: bool) -> Result<Transaction, String> {
-    if simulator {
-        // simulator laxity: the reference accepts txs without proof
-        // verification, so never fail on a proof decode.
-        Transaction::deserialize_skip_proofs(blob)
-    } else {
-        Transaction::deserialize(blob, 3)
-    }
-}
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     hex::decode(s).map_err(|e| format!("bad hex: {e}"))
@@ -2070,7 +1661,7 @@ fn main() {
             }
             Err(e) => {
                 eprintln!("load error: {e}");
-                0
+                std::process::exit(1);
             }
         }
     } else {
@@ -2115,7 +1706,7 @@ fn main() {
     let m2 = mempool.clone();
     let miner = Arc::new(Miner {
         address: wallet_addr,
-        simulator: true,
+        simulator,
         secret: wallet_secret,
     });
     let m3 = miner.clone();

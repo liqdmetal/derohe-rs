@@ -27,6 +27,11 @@ pub fn address_to_compressed(addr: &str) -> Result<Vec<u8>, String> {
 
 /// 33-byte compressed public key -> bech32 DERO address string.
 pub fn compressed_to_address(pk: &[u8]) -> Result<String, String> {
+    compressed_to_address_for_network(pk, true)
+}
+
+/// Encode a compressed DERO key using the selected network's address prefix.
+pub fn compressed_to_address_for_network(pk: &[u8], mainnet: bool) -> Result<String, String> {
     if pk.len() != 33 {
         return Err("key must be 33 bytes".into());
     }
@@ -35,7 +40,7 @@ pub fn compressed_to_address(pk: &[u8]) -> Result<String, String> {
     data_bytes.extend_from_slice(pk);
     let data_ints: Vec<usize> = data_bytes.iter().map(|&b| b as usize).collect();
     let data = convertbits(&data_ints, 8, 5, true)?;
-    bech32_encode("dero", &data)
+    bech32_encode(if mainnet { "dero" } else { "deto" }, &data)
 }
 
 // bech32 (rpc/bech32.go) — standard scheme.

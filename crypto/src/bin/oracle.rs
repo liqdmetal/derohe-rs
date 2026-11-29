@@ -2142,7 +2142,7 @@ fn handle(id: i64, op: &str, raw: &Value) -> Value {
                         scid,
                         blid,
                         txid,
-                        signer,
+                        signer: signer.into_bytes(),
                         bl_height: height,
                         bl_topoheight: 0,
                         bl_timestamp: ts,
@@ -2188,15 +2188,28 @@ fn handle(id: i64, op: &str, raw: &Value) -> Value {
                                 out.insert("ret".into(), json!(v.value_uint64.to_string()));
                             }
                             Vtype::String => {
-                                out.insert("ret".into(), json!(v.value_string));
+                                let bytes = v.as_bytes();
+                                out.insert("ret".into(), json!(String::from_utf8_lossy(bytes)));
+                                if std::str::from_utf8(bytes).is_err() {
+                                    out.insert("ret_hex".into(), json!(hex::encode(bytes)));
+                                }
                             }
                             _ => {}
                         }
-                        let mut keys: Vec<&String> = state.store.raw_keys.keys().collect();
+                        let mut keys: Vec<_> = state.store.raw_keys.keys().collect();
                         keys.sort();
                         let mut kv = serde_json::Map::new();
+                        let binary_keys = keys.iter().any(|k| std::str::from_utf8(k).is_err());
+                        let mut raw = serde_json::Map::new();
                         for k in keys {
-                            kv.insert(k.clone(), json!(hex::encode(&state.store.raw_keys[k])));
+                            let value = json!(hex::encode(&state.store.raw_keys[k]));
+                            if binary_keys {
+                                raw.insert(hex::encode(k), value.clone());
+                            }
+                            kv.insert(String::from_utf8_lossy(k).into_owned(), value);
+                        }
+                        if binary_keys {
+                            out.insert("store_hex".into(), json!(raw));
                         }
                         out.insert("store".into(), json!(kv));
                         // Emit external transfers (SEND_*) accumulated during
