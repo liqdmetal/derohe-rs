@@ -81,6 +81,8 @@ The standalone wallet accepts recovery words on standard input when its first ar
 Amounts are unsigned atomic units. A contract call can deposit native DERO with
 `--sc-deposit` and one or more distinct issued assets with `--asset-deposit SCID=amount`.
 The wallet adds a native fee leg when the call deposits only an issued asset.
+Use `--fees N` on a contract call or install to sign an exact fee in native atomic units.
+The fee also supplies the DVM storage budget. Omitting the option or passing zero uses the wallet's automatic fee.
 Use `--arg-string` for contract IDs stored as text, including the all-zero ID for DERO.
 Use `--arg-uint` for numeric contract parameters.
 

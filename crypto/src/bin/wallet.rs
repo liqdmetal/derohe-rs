@@ -22,6 +22,7 @@ use dero_crypto::tx_builder::{build_with_positions, RingMember, Transfer};
 #[derive(Debug, Default)]
 struct ScOptions {
     deposit: Option<u64>,
+    fees: Option<u64>,
     assets: Vec<([u8; 32], u64)>,
     ring: Option<usize>,
     args: Vec<(String, ArgValue)>,
@@ -40,6 +41,9 @@ fn sc_options(tokens: &[String]) -> Result<ScOptions, String> {
     for pair in &mut pairs {
         let value = &pair[1];
         match pair[0].as_str() {
+            "--fees" if opts.fees.is_none() => {
+                opts.fees = Some(atomic(value)?);
+            }
             "--sc-deposit" if opts.deposit.is_none() => {
                 opts.deposit = Some(atomic(value)?);
             }
@@ -183,8 +187,8 @@ fn main() {
     if args.len() < 4 || (!reading && args.len() < 5) {
         eprintln!("usage: wallet.exe <words> <dest> <amount> <daemon>");
         eprintln!("       wallet.exe <words|-> --balance [--topoheight N] [--scid hex] <daemon>");
-        eprintln!("       wallet.exe <words|-> --sc-install <code> [--ringsize 2|4] [--sc-deposit atomic] [--asset-deposit scid=atomic] [--arg-string k=v] [--arg-uint k=n] <daemon>");
-        eprintln!("       wallet.exe <words|-> --sc-call <scid> <entrypoint> [--arg k=v] [--ringsize 2|4] [--sc-deposit atomic] [--asset-deposit scid=atomic] [--arg-string k=v] [--arg-uint k=n] <daemon>");
+        eprintln!("       wallet.exe <words|-> --sc-install <code> [--fees atomic] [--ringsize 2|4] [--sc-deposit atomic] [--asset-deposit scid=atomic] [--arg-string k=v] [--arg-uint k=n] <daemon>");
+        eprintln!("       wallet.exe <words|-> --sc-call <scid> <entrypoint> [--arg k=v] [--fees atomic] [--ringsize 2|4] [--sc-deposit atomic] [--asset-deposit scid=atomic] [--arg-string k=v] [--arg-uint k=n] <daemon>");
         std::process::exit(1);
     }
     // "-" keeps recovery words out of process arguments.
@@ -368,7 +372,7 @@ fn main() {
             &scdata,
             &anchor.root,
             bits,
-            0,
+            options.fees.unwrap_or(0),
             &secret,
             &random,
         )
@@ -446,6 +450,25 @@ mod tests {
     }
     fn parse(items: &[&str]) -> Result<ScOptions, String> {
         sc_options(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn contract_fee_override_accepts_exact_unsigned_units_once() {
+        assert_eq!(parse(&[]).unwrap().fees, None);
+        assert_eq!(parse(&["--fees", "0"]).unwrap().fees, Some(0));
+        assert_eq!(
+            parse(&["--fees", "18446744073709551615"]).unwrap().fees,
+            Some(u64::MAX)
+        );
+        for args in [
+            &["--fees"][..],
+            &["--fees", "-1"],
+            &["--fees", "2.5"],
+            &["--fees", "18446744073709551616"],
+            &["--fees", "10", "--fees", "20"],
+        ] {
+            assert!(parse(args).is_err());
+        }
     }
 
     #[test]
