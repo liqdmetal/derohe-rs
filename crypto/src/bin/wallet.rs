@@ -7,9 +7,9 @@
 use ark_bn254::Fr;
 use ark_ec::PrimeGroup;
 use ark_ff::PrimeField;
-use dero_crypto::bulletproof::verify;
+
 use dero_crypto::curve::encode_compressed;
-use dero_crypto::elgamal::ElGamal;
+
 use dero_crypto::hash_to_point::base_g;
 use dero_crypto::mnemonics::words_to_key;
 use dero_crypto::rpc_addr::address_to_compressed;
@@ -18,15 +18,77 @@ use dero_crypto::rpc_args::{
 };
 use dero_crypto::tx_builder::{build_transaction, RingMember, Transfer};
 
+#[derive(Debug, Default)]
+struct ScOptions {
+    deposit: Option<u64>,
+    ring: Option<usize>,
+    args: Vec<(String, ArgValue)>,
+}
+
+fn sc_options(tokens: &[String], call: bool) -> Result<ScOptions, String> {
+    let mut opts = ScOptions::default();
+    let mut pairs = tokens.chunks_exact(2);
+    for pair in &mut pairs {
+        let value = &pair[1];
+        match pair[0].as_str() {
+            "--sc-deposit" if opts.deposit.is_none() => {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("deposit requires unsigned atomic units".into());
+                }
+                opts.deposit = Some(value.parse().map_err(|_| "deposit exceeds u64")?);
+            }
+            "--ringsize" if opts.ring.is_none() => {
+                opts.ring = Some(match value.as_str() {
+                    "2" => 2,
+                    "4" => 4,
+                    _ => return Err("SC ring size must be 2 or 4".into()),
+                });
+            }
+            "--arg" if call => {
+                let (key, raw) = value
+                    .split_once('=')
+                    .filter(|(k, _)| !k.is_empty())
+                    .ok_or("expected --arg name=value")?;
+                let lower = key.to_ascii_lowercase();
+                let text = ["token", "scid", "hash", "id", "maker", "taker", "addr"]
+                    .iter()
+                    .any(|s| lower.contains(s));
+                let val = if text {
+                    ArgValue::Str(raw.into())
+                } else {
+                    raw.parse::<u64>()
+                        .map(ArgValue::U64)
+                        .unwrap_or_else(|_| ArgValue::Str(raw.into()))
+                };
+                opts.args.push((key.into(), val));
+            }
+            _ => return Err(format!("unknown or repeated SC option {}", pair[0])),
+        }
+    }
+    if !pairs.remainder().is_empty() {
+        return Err("SC option requires a value".into());
+    }
+    Ok(opts)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
         eprintln!("usage: wallet.exe <words> <dest> <amount> <daemon>");
-        eprintln!("       wallet.exe <words> --sc-install <code> <daemon>");
-        eprintln!("       wallet.exe <words> --sc-call <scid> <entrypoint> [args] <daemon>");
+        eprintln!("       wallet.exe <words|-> --sc-install <code> [--ringsize 2|4] [--sc-deposit atomic] <daemon>");
+        eprintln!("       wallet.exe <words|-> --sc-call <scid> <entrypoint> [--arg k=v] [--ringsize 2|4] [--sc-deposit atomic] <daemon>");
         std::process::exit(1);
     }
-    let words = &args[1];
+    // "-" keeps recovery words out of process arguments.
+    let mut stdin_words = String::new();
+    let words = if args[1] == "-" {
+        std::io::stdin()
+            .read_line(&mut stdin_words)
+            .expect("read recovery words");
+        stdin_words.trim()
+    } else {
+        &args[1]
+    };
     let sc_install = args.len() >= 5 && args[2] == "--sc-install";
     let sc_call = args.len() >= 6 && args[2] == "--sc-call";
     let burn = args.len() >= 5 && args[2] == "--burn";
@@ -55,54 +117,20 @@ fn main() {
     } else {
         String::new()
     };
-    // SC-call extra args: --arg <name>=<value> pairs. Uint64 if the value
-    // parses as a number, else String.
-    let mut sc_args: Vec<(String, ArgValue)> = Vec::new();
-    let mut daemon = if sc_call {
-        args[5].clone()
-    } else if burn {
-        args[5].clone()
+    let options = if sc_call || sc_install {
+        let start = if sc_call { 5 } else { 4 };
+        sc_options(&args[start..args.len() - 1], sc_call).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        })
     } else {
-        args[4].clone()
+        ScOptions::default()
     };
-    if sc_call {
-        let mut i = 5;
-        while i + 1 < args.len() && args[i] == "--arg" {
-            if let Some((k, v)) = args[i + 1].split_once('=') {
-                // names hinting at a token/scid/hash are always strings
-                let kl = k.to_ascii_lowercase();
-                let is_hash_like = kl.contains("token")
-                    || kl.contains("scid")
-                    || kl.contains("hash")
-                    || kl.contains("id")
-                    || kl.contains("maker")
-                    || kl.contains("taker")
-                    || kl.contains("addr");
-                let val = if !is_hash_like {
-                    if let Ok(vu) = v.parse::<u64>() {
-                        ArgValue::U64(vu)
-                    } else {
-                        ArgValue::Str(v.to_string())
-                    }
-                } else {
-                    ArgValue::Str(v.to_string())
-                };
-                sc_args.push((k.to_string(), val));
-            }
-            i += 2;
-            // the last arg (daemon) is not an --arg pair
-            if i + 1 >= args.len() && !args[i].starts_with("--") {
-                break;
-            }
-        }
-        // daemon = the last positional arg after any --arg pairs
-        for a in args.iter().rev() {
-            if !a.starts_with("--") && !a.contains('=') {
-                daemon = a.clone();
-                break;
-            }
-        }
-    }
+    let sc_args = options.args;
+    let ring_size = options
+        .ring
+        .unwrap_or(if sc_install || sc_call { 4 } else { 8 });
+    let daemon = args.last().unwrap().clone();
 
     // 1. derive the wallet keys
     let seed = words_to_key(
@@ -122,62 +150,54 @@ fn main() {
     println!("sender:   {}", hex::encode(&sender_comp[..16]));
 
     // 2. fetch a ring from the daemon (GetRandomAddress)
-    let ring_addrs: Vec<String> = json_rpc(&daemon, "DERO.GetRandomAddress", serde_json::json!({}))
-        .get("result")
-        .and_then(|r| r.get("address"))
-        .and_then(|a| a.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    if ring_addrs.len() < 8 {
-        eprintln!("need >= 8 ring members, got {}", ring_addrs.len());
-        std::process::exit(1);
-    }
-    // the wallet's own address: derive it directly from our key — no daemon
-    // matching needed (the daemon's random list may not include us)
-    let self_addr = dero_crypto::rpc_addr::compressed_to_address(&sender_comp)
-        .unwrap_or_else(|_| ring_addrs[0].clone());
-    println!(
-        "self addr: {}",
-        self_addr.chars().take(24).collect::<String>()
-    );
-    // ring = [self, (dest or a random member), others] — ALL DISTINCT keys.
-    // SC installs AND calls use ring size 4 (like the reference).
-    let ring_size = if sc_install || sc_call { 4 } else { 8 };
+    let ring_addrs: Vec<String> = json_rpc(
+        &daemon,
+        "DERO.GetRandomAddress",
+        serde_json::json!({"scid":"0".repeat(64)}),
+    )
+    .get("result")
+    .and_then(|r| r.get("address"))
+    .and_then(|a| a.as_array())
+    .map(|a| {
+        a.iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect()
+    })
+    .unwrap_or_default();
+    let first_addr = ring_addrs
+        .first()
+        .expect("daemon returned no registered addresses");
+    let self_addr = dero_crypto::rpc_addr::compressed_to_address_for_network(
+        &sender_comp,
+        !first_addr.starts_with("deto1"),
+    )
+    .expect("sender address");
     let dest_for_ring = if sc_install || sc_call {
         ring_addrs
             .iter()
-            .find(|a| *a != &self_addr)
-            .cloned()
-            .unwrap_or_else(|| ring_addrs[0].clone())
+            .find(|a| address_to_compressed(a).is_ok_and(|key| key != sender_comp))
+            .expect("need a second registered ring member")
+            .clone()
     } else {
         dest.clone()
     };
-    let mut ring_members: Vec<String> = vec![self_addr.clone(), dest_for_ring.clone()];
-    for a in ring_addrs
-        .into_iter()
-        .filter(|a| a != &self_addr && a.as_str() != dest_for_ring)
-    {
-        // skip if the key is already present (dup)
-        let ak = address_to_compressed(&a).unwrap_or_default();
-        let dup = ring_members
-            .iter()
-            .any(|m| m == &a || address_to_compressed(m).map(|c| c == ak).unwrap_or(false));
-        if !dup {
-            ring_members.push(a);
-        }
-        if ring_members.len() >= ring_size {
+    let mut ring_members = vec![self_addr.clone(), dest_for_ring.clone()];
+    for a in ring_addrs {
+        if ring_members.len() == ring_size {
             break;
         }
+        let Ok(key) = address_to_compressed(&a) else {
+            continue;
+        };
+        if ring_members
+            .iter()
+            .all(|m| address_to_compressed(m).is_ok_and(|k| k != key))
+        {
+            ring_members.push(a);
+        }
     }
-    if ring_members.len() < ring_size {
-        eprintln!(
-            "need {ring_size} distinct ring members, got {}",
-            ring_members.len()
-        );
+    if ring_members.len() != ring_size {
+        eprintln!("need {ring_size} distinct registered members");
         std::process::exit(1);
     }
     let dest = dest_for_ring; // the 0-value destination for SC installs
@@ -189,56 +209,60 @@ fn main() {
         "DERO.GetEncryptedBalance",
         serde_json::json!({"address": ring_members[0], "scid": "0".repeat(64), "topoheight": -1}),
     );
-    let topoheight = eb0
+    let snapshot = eb0
         .get("result")
-        .and_then(|r| r.get("topoheight"))
-        .and_then(|t| t.as_i64())
-        .unwrap_or(-1);
-    println!("resolved topoheight: {}", topoheight);
-    let mut ring: Vec<RingMember> = Vec::new();
-    let mut roothash = [0u8; 32];
-    for (i, addr) in ring_members.iter().enumerate() {
+        .expect("sender is not registered at this daemon");
+    let topoheight = snapshot["topoheight"]
+        .as_i64()
+        .expect("missing account topoheight");
+    let blockhash = snapshot["blockhash"]
+        .as_str()
+        .expect("missing snapshot block hash");
+    let blid: [u8; 32] = hex::decode(blockhash)
+        .expect("block hash")
+        .try_into()
+        .expect("block hash length");
+    let height = snapshot["height"]
+        .as_u64()
+        .expect("missing snapshot height");
+    let root = snapshot["treehash"].as_str().expect("missing balance root");
+    let roothash: [u8; 32] = hex::decode(root)
+        .expect("balance root")
+        .try_into()
+        .expect("balance root length");
+    let mut max_bits = 0;
+    let mut ring = Vec::new();
+    for addr in &ring_members {
         let eb = json_rpc(
             &daemon,
             "DERO.GetEncryptedBalance",
-            serde_json::json!({"address": addr, "scid": "0".repeat(64), "topoheight": topoheight}),
+            serde_json::json!({
+                "address":addr, "scid":"0".repeat(64), "topoheight":topoheight
+            }),
         );
-        let res = eb.get("result").expect("balance result");
-        let treehash = res.get("treehash").and_then(|t| t.as_str()).unwrap_or("");
-        if treehash.len() == 64 {
-            let mut rh = [0u8; 32];
-            rh.copy_from_slice(&hex::decode(treehash).expect("roothash hex"));
-            if i == 0 {
-                roothash = rh;
-            }
+        let res = eb.get("result").expect("registered member balance");
+        if res["blockhash"] != blockhash
+            || res["treehash"] != root
+            || res["topoheight"] != topoheight
+        {
+            eprintln!("ring balances came from different snapshots");
+            std::process::exit(1);
         }
-        let data = res.get("data").and_then(|d| d.as_str()).unwrap_or("");
-        let raw = hex::decode(data).unwrap_or_default();
-        // NonceBalance = uvarint nonce + 66-byte ElGamal; unregistered
-        // members get a zero balance (Go constructs (G, G) for them)
-        let balance = if raw.len() >= 67 {
-            let mut pos = 0;
-            while pos < raw.len() && raw[pos] & 0x80 != 0 {
-                pos += 1;
-            }
-            pos += 1;
-            ElGamal::deserialize(&raw[pos..pos + 66]).expect("elgamal")
-        } else {
-            // zero balance: Left = G, Right = G (Go's ConstructElGamal)
-            let g = base_g();
-            ElGamal { left: g, right: g }
-        };
-        let comp = address_to_compressed(addr).expect("addr");
-        let mut pk = [0u8; 33];
-        pk.copy_from_slice(&comp);
-        if i == 0 {
-            // debug: decode the self balance
-            let val =
-                dero_crypto::tx_builder::decode_balance(&balance, &secret).unwrap_or(u64::MAX);
-            println!("self decoded balance: {}", val);
-        }
+        let bits = res["bits"]
+            .as_u64()
+            .filter(|b| *b > 0 && *b <= 230)
+            .expect("valid balance lookup width");
+        max_bits = max_bits.max(bits as usize);
+        let raw = hex::decode(res["data"].as_str().expect("missing encrypted balance"))
+            .expect("balance hex");
+        let balance = dero_crypto::balance_serdes::NonceBalance::deserialize(&raw)
+            .expect("native encrypted balance")
+            .balance;
         ring.push(RingMember {
-            public_key: pk,
+            public_key: address_to_compressed(addr)
+                .expect("address")
+                .try_into()
+                .unwrap(),
             balance,
             balance_decoded: 0,
         });
@@ -255,45 +279,16 @@ fn main() {
     };
     ring[0].balance_decoded = self_balance;
     println!("self decrypted balance: {}", self_balance);
-    // debug: print each ring member's pointer (graviton hash truncated to bpp)
-    for (i, m) in ring.iter().enumerate() {
-        let ptr = &dero_crypto::graviton::grav_hash(&m.public_key)[..2];
-        println!(
-            "  member[{}] {} ptr={}",
-            i,
-            hex::encode(&m.public_key[..6]),
-            hex::encode(ptr)
-        );
-    }
-
-    // 4. build the transaction — reference the CURRENT block hash + height
-    //    (the daemon's GetInfo provides them; the tx must reference a real
-    //    block or the chain rejects it)
-    let info = json_rpc(&daemon, "DERO.GetInfo", serde_json::json!({}));
-    let height: u64 = info
-        .get("result")
-        .and_then(|r| r.get("height"))
-        .and_then(|h| h.as_u64())
-        .unwrap_or(0);
-    let mut blid = [0u8; 32];
-    // the tip block hash (the tx must reference a real block)
-    let blid_hex = info
-        .get("result")
-        .and_then(|r| r.get("top_block_hash"))
-        .and_then(|b| b.as_str())
-        .unwrap_or("");
-    if blid_hex.len() == 64 {
-        blid.copy_from_slice(&hex::decode(blid_hex).expect("blid hex"));
-    }
-    println!(
-        "height: {} blid: {}",
-        height,
-        hex::encode(blid)[..16].to_string()
-    );
+    // Native TransferPayload0 adds six spare depth bits, then three on the first build.
+    let max_bits = max_bits + 9;
     let transfers = vec![Transfer {
         destination: dest.clone(),
         amount,
-        burn: if burn { amount } else { 0 }, // TX_BURN: the amount IS burned
+        burn: if burn {
+            amount
+        } else {
+            options.deposit.unwrap_or(0)
+        },
         scid: [0u8; 32],
         payload_rpc: Vec::new(),
     }];
@@ -359,209 +354,124 @@ fn main() {
     if burn {
         println!("BURN tx: {amount} atomic to {dest}");
     }
-    let tx = build_transaction(
-        &transfers,
-        &[ring],
-        0,
-        1,
-        &blid,
-        height,
-        &scdata,
-        &roothash,
-        9,
-        0,
-        &secret,
-        &[0x5au8; 16384],
-    )
-    .expect("build_transaction");
-    if std::env::var("SC_DEBUG").is_ok() {
-        let mb = tx.scdata.marshal_binary().unwrap_or_default();
-        eprintln!(
-            "wallet scdata marshal {} bytes: {}",
-            mb.len(),
-            hex::encode(&mb[..mb.len().min(80)])
-        );
+    if options.deposit.is_some_and(|n| n > self_balance) {
+        eprintln!("SC deposit exceeds available balance");
+        std::process::exit(1);
     }
-
-    // 5. self-verify the proof
-    let txid = tx.get_hash(2);
-    println!("txid: {}", hex::encode(txid));
-    println!(
-        "tx.height = {} tx.blid = {}",
-        tx.height,
-        hex::encode(&tx.blid[..8])
-    );
-    println!(
-        "tx.npayloads = {} scdata.len = {}",
-        tx.payloads.len(),
-        tx.scdata.len()
-    );
-    for (i, p) in tx.payloads.iter().enumerate() {
-        let ok = verify(
-            &p.scid,
-            i as i32,
-            &p.statement,
-            p.proof.as_ref().unwrap(),
-            &txid,
-            p.burn_value,
-        );
-        println!("proof[{}] self-verify: {}", i, ok);
-        if !ok {
-            // debug: does the proof bind a different txid? recompute with bpp=3
-            let txid3 = tx.get_hash(3);
-            let ok3 = verify(
-                &p.scid,
-                i as i32,
-                &p.statement,
-                p.proof.as_ref().unwrap(),
-                &txid3,
-                p.burn_value,
-            );
-            println!("  (bpp3 txid verify: {})", ok3);
+    // Go restricts install IDs at both ends. Rebuild with another valid ring
+    // ordering and pointer width before submission, as its wallet does.
+    let rings = [ring];
+    let mut attempt = 0;
+    let tx = loop {
+        let mut random = [0u8; 16_384];
+        getrandom::getrandom(&mut random).expect("OS proof randomness");
+        let sender_slot = if sc_install { attempt % 2 } else { 0 };
+        let bits = max_bits + (attempt / 2) * 8;
+        if bits >= 240 || attempt >= 40 {
+            eprintln!("could not build a permitted install identifier");
+            std::process::exit(1);
         }
+        let tx = build_transaction(
+            &transfers,
+            &rings,
+            sender_slot,
+            1 - sender_slot,
+            &blid,
+            height,
+            &scdata,
+            &roothash,
+            bits,
+            0,
+            &secret,
+            &random,
+        )
+        .expect("build_transaction");
+        let id = tx.get_hash(tx.payloads[0].statement.bpp());
+        if !sc_install || (id[0] >= 0x80 && id[31] >= 0x80) {
+            break tx;
+        }
+        attempt += 1;
+    };
+    let bpp = tx.payloads[0].statement.bpp();
+    let txid = hex::encode(tx.get_hash(bpp));
+    if !dero_crypto::tx_builder::self_verify(&tx) {
+        eprintln!("local proof verification failed");
+        std::process::exit(1);
     }
-
-    // 6. broadcast (simnode's SubmitTX expects {"blob": "hex"})
-    let blob = hex::encode(tx.serialize(2));
-    println!("blob: {}", blob);
-    // debug: the serialized header bytes
-    println!("ser[..40]: {}", blob.chars().take(80).collect::<String>());
-    // roundtrip debug: serialize -> deserialize (strict)
-    match dero_crypto::transaction::Transaction::deserialize(&tx.serialize(2), 2) {
-        Ok(_) => println!("roundtrip strict: OK"),
-        Err(e) => println!("roundtrip strict: ERR {e}"),
-    }
-    // cross-check: what txid does GO compute for this blob?
-    let chk = json_rpc(
+    let blob = hex::encode(tx.serialize(bpp));
+    let mut response = json_rpc(
         &daemon,
-        "DERO.CheckTxHash",
-        serde_json::json!({"blob": blob}),
+        "DERO.SendRawTransaction",
+        serde_json::json!({"tx_as_hex":blob}),
     );
-    let go_txid = chk
-        .get("result")
-        .and_then(|r| r.get("txid"))
-        .and_then(|t| t.as_str())
-        .unwrap_or("ERR")
-        .to_string();
-    println!(
-        "GO txid for our blob: {}",
-        go_txid.chars().take(24).collect::<String>()
-    );
-    println!(
-        "our txid:            {}",
-        hex::encode(txid).chars().take(24).collect::<String>()
-    );
-    let resp = json_rpc(&daemon, "DERO.SubmitTX", serde_json::json!({"blob": blob}));
-    println!(
-        "submit: {}",
-        serde_json::to_string(&resp)
-            .unwrap_or_default()
-            .chars()
-            .take(200)
-            .collect::<String>()
-    );
-}
-
-fn sender_bech32(comp: &[u8; 33]) -> String {
-    // minimal bech32 for the wallet address (testnet deto1 prefix)
-    let mut data = vec![0u8; 0];
-    data.extend_from_slice(comp);
-    let mut conv = vec![0u8; 0];
-    // 8-to-5 bit conversion
-    let mut acc: u32 = 0;
-    let mut bits: u32 = 0;
-    for b in comp.iter().chain(std::iter::once(&0u8)) {
-        acc = (acc << 8) | *b as u32;
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            conv.push(((acc >> bits) & 31) as u8);
-        }
+    if response["error"]["code"].as_i64() == Some(-32601) {
+        response = json_rpc(&daemon, "DERO.SubmitTX", serde_json::json!({"blob":blob}));
     }
-    if bits > 0 {
-        conv.push(((acc << (5 - bits)) & 31) as u8);
+    if response["result"]["status"] != "OK" || response["result"]["txid"] != txid {
+        eprintln!("transaction was not accepted: {response}");
+        std::process::exit(1);
     }
-    let charset = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-    let mut s = String::from("deto1");
-    for c in conv {
-        s.push(charset[c as usize] as char);
-    }
-    s
+    println!("txid: {txid}");
 }
 
 fn json_rpc(daemon: &str, method: &str, params: serde_json::Value) -> serde_json::Value {
-    let body = serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": method, "params": params});
+    let mut body = serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": method});
+    if !params.as_object().is_some_and(|fields| fields.is_empty()) {
+        body["params"] = params;
+    }
     let body_str = body.to_string();
     use std::io::{Read, Write};
     let mut client = std::net::TcpStream::connect(daemon).expect("connect");
     client
         .set_read_timeout(Some(std::time::Duration::from_secs(30)))
         .ok();
-    let req = format!(
-        "POST /json_rpc HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-        daemon,
-        body_str.len(),
-        body_str
-    );
-    client.write_all(req.as_bytes()).expect("write");
-    // read the response headers
-    let mut buf = [0u8; 8192];
-    let mut header = Vec::new();
-    loop {
-        let n = client.read(&mut buf).expect("read hdr");
-        if n == 0 {
-            break;
-        }
-        header.extend_from_slice(&buf[..n]);
-        if header.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
+    // HTTP/1.0 and close delimit the complete reply, including large Go responses.
+    let req = format!("POST /json_rpc HTTP/1.0\r\nHost: {daemon}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_str}", body_str.len());
+    client.write_all(req.as_bytes()).expect("write request");
+    let mut response = Vec::new();
+    client
+        .read_to_end(&mut response)
+        .expect("read daemon response");
+    let body = response
+        .windows(4)
+        .position(|x| x == b"\r\n\r\n")
+        .expect("missing HTTP headers")
+        + 4;
+    serde_json::from_slice(&response[body..]).expect("daemon JSON response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn parse(items: &[&str]) -> Result<ScOptions, String> {
+        sc_options(
+            &items.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            true,
+        )
     }
-    let head = String::from_utf8_lossy(&header).to_string();
-    let mut body_resp = String::new();
-    if let Some(idx) = head.find("\r\n\r\n") {
-        let mut rest = header[idx + 4..].to_vec();
-        // Content-Length
-        let cl = head
-            .lines()
-            .find(|l| l.to_ascii_lowercase().starts_with("content-length"))
-            .and_then(|l| l.split(':').nth(1))
-            .and_then(|v| v.trim().parse::<usize>().ok());
-        match cl {
-            Some(len) => {
-                while rest.len() < len {
-                    let n = client.read(&mut buf).expect("read body");
-                    if n == 0 {
-                        break;
-                    }
-                    rest.extend_from_slice(&buf[..n]);
-                }
-                rest.truncate(len);
-                body_resp = String::from_utf8_lossy(&rest).to_string();
-            }
-            None => {
-                // chunked
-                let mut acc = String::from_utf8_lossy(&rest).to_string();
-                let mut tmp = Vec::new();
-                loop {
-                    let n = client.read(&mut buf).expect("read chunk");
-                    if n == 0 {
-                        break;
-                    }
-                    tmp.extend_from_slice(&buf[..n]);
-                    let s = String::from_utf8_lossy(&tmp).to_string();
-                    if let Some(crlf) = s.find("\r\n") {
-                        let size = usize::from_str_radix(s[..crlf].trim(), 16).unwrap_or(0);
-                        if size == 0 {
-                            break;
-                        }
-                        acc.push_str(&s[crlf + 2..crlf + 2 + size]);
-                        tmp.clear();
-                    }
-                }
-                body_resp = acc;
-            }
+
+    #[test]
+    fn deposit_and_ring_options_accept_exact_units_without_changing_defaults() {
+        let empty = parse(&[]).unwrap();
+        assert_eq!(empty.deposit, None);
+        assert_eq!(empty.ring, None);
+        let options = parse(&[
+            "--arg",
+            "exp=8",
+            "--ringsize",
+            "2",
+            "--sc-deposit",
+            "9007199254740993",
+        ])
+        .unwrap();
+        assert_eq!(options.deposit, Some(9_007_199_254_740_993));
+        assert_eq!(options.ring, Some(2));
+        assert_eq!(options.args, [("exp".to_string(), ArgValue::U64(8))]);
+        for value in ["-1", "0.1", "1e6", "18446744073709551616"] {
+            assert!(parse(&["--sc-deposit", value]).is_err());
         }
+        assert!(parse(&["--ringsize", "3"]).is_err());
+        assert!(parse(&["--sc-deposit"]).is_err());
+        assert!(parse(&["--sc-deposit", "1", "--sc-deposit", "2"]).is_err());
     }
-    serde_json::from_str(&body_resp).unwrap_or(serde_json::json!({"error": body_resp}))
 }
