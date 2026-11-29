@@ -588,6 +588,53 @@ pub fn process_transaction_sc(
     tx: &Transaction,
     k0_floor_height: Option<u64>,
 ) -> Result<u64, String> {
+    apply_transaction_sc(
+        cache,
+        ss,
+        balance_tree,
+        sc_meta,
+        bl_height,
+        bl_topoheight,
+        bl_timestamp,
+        blid,
+        tx,
+        k0_floor_height,
+    )
+    .map_err(|failure| match failure {
+        ScFailure::Contract(reason) | ScFailure::Block(reason) => reason,
+    })
+}
+
+enum ScFailure {
+    Contract(String),
+    Block(String),
+}
+
+impl From<String> for ScFailure {
+    fn from(reason: String) -> Self {
+        Self::Contract(reason)
+    }
+}
+
+impl From<&str> for ScFailure {
+    fn from(reason: &str) -> Self {
+        Self::Contract(reason.to_owned())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_transaction_sc(
+    cache: &mut std::collections::HashMap<[u8; 32], crate::graviton::Tree>,
+    ss: &mut crate::sc::Snapshot,
+    balance_tree: &mut crate::graviton::Tree,
+    sc_meta: &mut crate::graviton::Tree,
+    bl_height: u64,
+    bl_topoheight: u64,
+    bl_timestamp: u64,
+    blid: &[u8; 32],
+    tx: &Transaction,
+    k0_floor_height: Option<u64>,
+) -> Result<u64, ScFailure> {
     if tx.scdata.is_empty() {
         return Ok(tx_fees(tx));
     }
@@ -643,7 +690,7 @@ pub fn process_transaction_sc(
     let entrypoint;
     let mut meta_type: u8 = 0;
 
-    match action {
+    let execution = match action {
         1 => {
             // SC_INSTALL (Go rpc.SC_INSTALL = 1; SC_CALL = 0)
             scid = txid;
@@ -722,14 +769,27 @@ pub fn process_transaction_sc(
                 &scdata_bytes,
                 fees,
             )?;
+            Ok(())
         }
         0 => {
-            // SC_CALL (Go rpc.SC_CALL = 0)
-            scid = tx.scdata.get_hash("SC_ID").unwrap_or([0u8; 32]);
-            let entry = tx
-                .scdata
-                .get_string("entrypoint")
-                .ok_or("no entrypoint provided")?;
+            // A missing call argument reaches native ErrorRevert before it loads
+            // the target. An unknown installed target below returns directly.
+            let (Some(target), Some(entry)) = (
+                tx.scdata.get_hash("SC_ID"),
+                tx.scdata.get_string("entrypoint"),
+            ) else {
+                return Err(discard_call(
+                    "missing SCID or entrypoint".into(),
+                    cache,
+                    ss,
+                    balance_tree,
+                    &signer,
+                    &txid,
+                    &incoming_value,
+                    is_seamless_migration_call(tx),
+                ));
+            };
+            scid = target;
             entrypoint = entry;
             // must be installed
             if w_sc_tree.get(&sc_meta_key(&scid)).is_none() {
@@ -737,30 +797,54 @@ pub fn process_transaction_sc(
             }
             w_sc_data_tree = wrapped_tree(cache, ss, &scid);
             let (balance, sc_parsed) = read_sc(&mut w_sc_data_tree, &scid);
-            let sc_parsed = sc_parsed.ok_or("SC not found")?;
-            execute_sc_function(
-                &mut w_sc_tree,
-                &mut w_sc_data_tree,
-                &scid,
-                bl_height,
-                bl_topoheight,
-                bl_timestamp,
-                blid,
-                &txid,
-                &sc_parsed,
-                &entrypoint,
-                balance,
-                &signer,
-                &incoming_value,
-                &scdata_bytes,
-                fees,
-            )?;
+            sc_parsed
+                .ok_or_else(|| "SC not found".to_owned())
+                .and_then(|sc| {
+                    execute_sc_function(
+                        &mut w_sc_tree,
+                        &mut w_sc_data_tree,
+                        &scid,
+                        bl_height,
+                        bl_topoheight,
+                        bl_timestamp,
+                        blid,
+                        &txid,
+                        &sc,
+                        &entrypoint,
+                        balance,
+                        &signer,
+                        &incoming_value,
+                        &scdata_bytes,
+                        fees,
+                    )
+                    .map(|_| ())
+                })
         }
         _ => return Err("unknown action".into()),
-    }
+    };
 
-    // sanity check + commit
-    sanity_check_external_transfers(&mut w_sc_data_tree, balance_tree, &scid)?;
+    let execution = execution
+        .and_then(|()| sanity_check_external_transfers(&mut w_sc_data_tree, balance_tree, &scid));
+    if let Err(reason) = execution {
+        return Err(discard_call(
+            reason,
+            cache,
+            ss,
+            balance_tree,
+            &signer,
+            &scid,
+            &incoming_value,
+            is_seamless_migration_call(tx),
+        ));
+    }
+    // process_external consumes the transfers. Keep the issued-asset IDs so
+    // their updated recipient balances are included in the block's metadata.
+    let sent_assets: std::collections::HashSet<_> = w_sc_data_tree
+        .transfers
+        .iter()
+        .map(|transfer| transfer.asset)
+        .filter(|id| *id != [0; 32] && *id != scid)
+        .collect();
     process_external(
         cache,
         ss,
@@ -774,28 +858,57 @@ pub fn process_transaction_sc(
     // NoSigner bit), matching Go where the wrapper wraps the caller's tree
     // directly.
     let meta_key = sc_meta_key(&scid);
-    if let Some(mut v) = w_sc_tree.get(&meta_key) {
-        // Go sets meta.DataHash = the SCID data tree's hash in the commit
-        // phase (blockchain.go:983/991: meta.DataHash = v.Hash()). Without
-        // it the SC_META entry bytes diverge from the chain's.
-        if let Some(data_tree) = cache.get(&scid) {
-            let dh = data_tree.hash();
-            if v.len() == 33 {
-                v[1..].copy_from_slice(&dh);
-            }
-        }
-        sc_meta.put(&meta_key, &v);
-    }
-    let sent_assets: std::collections::HashSet<_> = w_sc_data_tree
-        .transfers
-        .iter()
-        .map(|transfer| transfer.asset)
-        .filter(|id| *id != [0; 32] && *id != scid)
-        .collect();
+    let meta = w_sc_tree
+        .get(&meta_key)
+        .ok_or_else(|| ScFailure::Block("executed contract has no metadata".to_owned()))?;
+    sc_meta.put(&meta_key, &meta);
+    commit_asset_root(cache, sc_meta, &scid).map_err(ScFailure::Block)?;
     for asset in sent_assets {
-        commit_asset_root(cache, sc_meta, &asset)?;
+        commit_asset_root(cache, sc_meta, &asset).map_err(ScFailure::Block)?;
     }
     Ok(fees)
+}
+
+const SEAMLESS_MIGRATION: [u8; 32] = {
+    let mut id = [0; 32];
+    id[31] = 2;
+    id
+};
+
+fn is_seamless_migration_call(tx: &Transaction) -> bool {
+    tx.scdata.get_uint64("SC_ACTION") == Some(0)
+        && tx.scdata.iter().any(|arg| {
+            arg.name == SC_ID
+                && match &arg.value {
+                    ArgValue::Hash(id) => *id == SEAMLESS_MIGRATION,
+                    ArgValue::Str(id) => {
+                        id.as_bytes() == SEAMLESS_MIGRATION
+                            || id.eq_ignore_ascii_case(&hex::encode(SEAMLESS_MIGRATION))
+                    }
+                    _ => false,
+                }
+        })
+}
+
+fn discard_call(
+    reason: String,
+    cache: &mut std::collections::HashMap<[u8; 32], Tree>,
+    ss: &crate::sc::Snapshot,
+    balance: &mut Tree,
+    signer: &[u8; 33],
+    scid: &[u8; 32],
+    incoming: &std::collections::HashMap<[u8; 32], u64>,
+    migration_call: bool,
+) -> ScFailure {
+    if migration_call {
+        return ScFailure::Block(reason);
+    }
+    match crate::sc::error_revert(cache, ss, balance, signer, scid, incoming) {
+        Ok(()) => ScFailure::Contract(reason),
+        Err(err) => ScFailure::Block(format!(
+            "cannot return discarded call's attached funds: {err}"
+        )),
+    }
 }
 
 fn commit_asset_root(
@@ -875,7 +988,7 @@ pub fn add_complete_block(
         fees += process_transaction_checked(&mut sc_data, tx, balance_tree, height, true)?;
         if tx.tx_type == TX_SC {
             let blid = bl.get_hash();
-            let _ = process_transaction_sc(
+            match apply_transaction_sc(
                 &mut sc_data,
                 &mut ss,
                 balance_tree,
@@ -886,8 +999,14 @@ pub fn add_complete_block(
                 &blid,
                 tx,
                 k0_floor,
-            )
-            .map_err(|e| eprintln!("SC apply error: {e}"));
+            ) {
+                Ok(_) => {}
+                Err(ScFailure::Contract(reason)) if is_seamless_migration_call(tx) => {
+                    return Err(reason)
+                }
+                Err(ScFailure::Contract(reason)) => eprintln!("SC apply error: {reason}"),
+                Err(ScFailure::Block(reason)) => return Err(reason),
+            }
         }
     }
     // Token transfers can change more trees than the invoked contract. Go commits

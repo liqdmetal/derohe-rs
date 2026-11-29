@@ -330,28 +330,55 @@ pub fn error_revert(
     signer: &[u8; 33],
     scid: &[u8; 32],
     incoming_values: &std::collections::HashMap<[u8; 32], u64>,
-) {
-    let zeroscid = [0u8; 32];
-    for (scid_asset, burnvalue) in incoming_values {
-        let curbtree: &mut Tree = if *scid_asset == zeroscid {
-            balance_tree
-        } else if *scid_asset == *scid {
-            cache
-                .entry(*scid)
-                .or_insert_with(|| ss.get_tree(&String::from_utf8_lossy(scid).to_string()))
+) -> Result<(), String> {
+    // process_transaction has already applied the wire deltas and fee.
+    // Validate every refund account before crediting any of them. A missing
+    // signer or leaf is a block transition error in the reference.
+    let mut credits = Vec::with_capacity(incoming_values.len());
+    for (asset, amount) in incoming_values {
+        let prior = if *asset == [0; 32] {
+            &*balance_tree
         } else {
             cache
-                .entry(*scid_asset)
-                .or_insert_with(|| ss.get_tree(&String::from_utf8_lossy(scid_asset).to_string()))
+                .get(asset)
+                .or_else(|| {
+                    // The called contract's own tree must already be present.
+                    if asset == scid {
+                        return None;
+                    }
+                    let name = std::str::from_utf8(asset).ok()?;
+                    ss.trees.get(name)
+                })
+                .ok_or("missing refund asset tree")?
         };
-        let balance_serialized = curbtree
+        let raw = prior
             .get(signer)
-            .unwrap_or_else(|| panic!("signer balance missing"));
-        let mut nb = crate::balance_serdes::NonceBalance::deserialize(&balance_serialized)
-            .expect("bad balance");
-        nb.balance = nb.balance.plus(&crate::chain::be32(*burnvalue));
-        curbtree.put(signer, &nb.serialize());
+            .ok_or("refund signer has no balance in the asset tree")?;
+        let mut account = crate::balance_serdes::NonceBalance::deserialize(&raw)?;
+        account.balance = account.balance.plus(&crate::chain::be32(*amount));
+        credits.push((*asset, account.serialize()));
     }
+    for (asset, data) in credits {
+        let tree = if asset == [0; 32] {
+            &mut *balance_tree
+        } else {
+            match cache.entry(asset) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let name =
+                        std::str::from_utf8(&asset).map_err(|_| "invalid refund tree name")?;
+                    e.insert(
+                        ss.trees
+                            .get(name)
+                            .ok_or("missing refund asset tree")?
+                            .clone(),
+                    )
+                }
+            }
+        };
+        tree.put(signer, &data);
+    }
+    Ok(())
 }
 
 /// ProcessExternal (simulator.go): commit the SC data tree writes + meta,
