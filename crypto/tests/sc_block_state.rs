@@ -17,6 +17,44 @@ use dero_crypto::{
 use std::collections::HashMap;
 
 #[test]
+fn issuer_receives_its_token_without_recording_an_own_asset_custody_leaf() {
+    use dero_crypto::dvm::parse_smart_contract;
+    use dero_crypto::sc::{execute_sc_function, load_sc_asset_value, TreeWrapper};
+
+    let scid = [0x83; 32];
+    let collateral = [0xba; 32];
+    let program = parse_smart_contract(
+        "Function Repay() Uint64\n10 STORE(\"repaid\", ASSETVALUE(SCID()))\n20 RETURN 0\nEnd Function",
+    ).unwrap();
+    let mut data = TreeWrapper::new(Tree::new("vault"));
+    execute_sc_function(
+        &mut TreeWrapper::new(Tree::new("meta")),
+        &mut data,
+        &scid,
+        100,
+        100,
+        1,
+        &[1; 32],
+        &[2; 32],
+        &program,
+        "Repay",
+        0,
+        &[0; 33],
+        &HashMap::from([(scid, 11), (collateral, 7)]),
+        &Arguments(vec![]).marshal_binary().unwrap(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        data.tree
+            .get(&Variable::new_string("", "repaid").marshal_binary()),
+        Some(Variable::new_uint64("", 11).marshal_binary())
+    );
+    assert_eq!(data.tree.get(&scid), None);
+    assert_eq!(load_sc_asset_value(&data, &scid, &collateral), 7);
+}
+
+#[test]
 fn contract_storage_budget_matches_native_across_local_function_calls() {
     use dero_crypto::dvm::parse_smart_contract;
     use dero_crypto::sc::{execute_sc_function, TreeWrapper};

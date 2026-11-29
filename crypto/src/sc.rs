@@ -66,9 +66,11 @@ pub fn load_sc_asset_value(data: &TreeWrapper, _scid: &[u8; 32], asset: &[u8; 32
     }
 }
 
-/// StoreSCValue: 8-byte BE u64 at `key` in the SC data tree.
-pub fn store_sc_value(data: &mut TreeWrapper, _scid: &[u8; 32], key: &[u8], value: &[u8]) {
-    data.put(key, value);
+/// StoreSCValue excludes the issuer's own asset key from persistent custody.
+pub fn store_sc_value(data: &mut TreeWrapper, scid: &[u8; 32], key: &[u8], value: &[u8]) {
+    if key != scid {
+        data.put(key, value);
+    }
 }
 
 /// Wrapped_tree (sc.go): grab the SC data tree (from cache or snapshot),
@@ -210,6 +212,9 @@ pub fn execute_sc_function(
     // the trailing type byte, value = Variable marshal).
     for (k, v) in state.store.raw_keys.iter() {
         let kb = k.as_slice();
+        if kb == scid {
+            continue;
+        }
         if v.is_empty() {
             data_tree.tree.delete(kb);
         } else {
