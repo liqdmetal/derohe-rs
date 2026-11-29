@@ -6,6 +6,8 @@ use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 type Hash = [u8; 32];
+pub(super) const REFERENCE_STATE_UNAVAILABLE: &str =
+    "transaction reference balance snapshot unavailable";
 type Rpc<'a> = dyn FnMut(&str, Value) -> Result<Value, String> + 'a;
 
 struct PeerBlock {
@@ -182,32 +184,61 @@ fn rpc_method_not_found(error: &str) -> bool {
         .is_some_and(|rpc_error| rpc_error["code"].as_i64() == Some(-32601))
 }
 
-fn seed(rpc: &mut Rpc, store: &mut ChainStore, genesis: PeerBlock) -> Result<(), String> {
+fn load_genesis_rows(
+    tree: &mut dero_crypto::graviton::Tree,
+    entries: &Value,
+) -> Result<(), String> {
+    for entry in entries.as_array().ok_or("missing genesis snapshot rows")? {
+        let key = hex::decode(entry["key"].as_str().ok_or("missing genesis key")?)
+            .map_err(|e| e.to_string())?;
+        let value = hex::decode(entry["value"].as_str().ok_or("missing genesis value")?)
+            .map_err(|e| e.to_string())?;
+        if tree.get(&key).is_some() {
+            return Err("duplicate genesis snapshot key".into());
+        }
+        tree.put(&key, &value);
+    }
+    Ok(())
+}
+
+fn seed(
+    rpc: &mut Rpc,
+    store: &mut ChainStore,
+    genesis: PeerBlock,
+    simulator: bool,
+    peer_height: u64,
+) -> Result<(), String> {
     if !genesis.block.tips.is_empty() || !genesis.block.tx_hashes.is_empty() {
         return Err("unsupported nonempty genesis references".into());
     }
     verify_body_commitment(&genesis.block, &[])?;
-    match rpc("DERO.DumpBalances", json!({"height":0})) {
+    let stock = simulator && super::simulator_genesis::matches_stock_genesis(&genesis.block);
+    let stock_root = match rpc("DERO.DumpBalances", json!({"height":0})) {
         Ok(dump) => {
             if dump.get("status").is_some_and(|status| status != "OK") {
                 return Err("peer did not provide a usable genesis snapshot".into());
             }
-            let entries = dump["entries"]
-                .as_array()
-                .ok_or("missing genesis balance rows")?;
-            for entry in entries {
-                let key = hex::decode(entry["key"].as_str().ok_or("missing balance key")?)
-                    .map_err(|e| e.to_string())?;
-                let value = hex::decode(entry["value"].as_str().ok_or("missing balance value")?)
-                    .map_err(|e| e.to_string())?;
-                store.balance.put(&key, &value);
-            }
-            if dump
+            load_genesis_rows(&mut store.balance, &dump["entries"])?;
+            if stock {
+                load_genesis_rows(&mut store.sc_meta, &dump["meta_entries"])?;
+                for (field, actual) in [
+                    ("root", store.balance.hash()),
+                    ("meta_root", store.sc_meta.hash()),
+                ] {
+                    if dump
+                        .get(field)
+                        .is_some_and(|value| hash(value) != Ok(actual))
+                    {
+                        return Err("stock simulator genesis dump root mismatch".into());
+                    }
+                }
+            } else if dump
                 .get("meta_entries")
                 .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
             {
                 return Err("genesis includes contract metadata without contract data".into());
             }
+            stock.then(|| store.roothash())
         }
         Err(error) if rpc_method_not_found(&error) => {
             chain::add_complete_block(
@@ -221,18 +252,33 @@ fn seed(rpc: &mut Rpc, store: &mut ChainStore, genesis: PeerBlock) -> Result<(),
                 store.hf4_activation_height,
                 &store.sc_data_trees,
             )?;
+            if stock {
+                let root = super::simulator_genesis::native_state_root(&genesis.block, rpc)?;
+                if !super::simulator_genesis::is_known_state_root(&root) {
+                    return Err("unsupported stock simulator genesis state root".into());
+                }
+                super::simulator_genesis::add_premine(&mut store.balance)?;
+                Some(root)
+            } else {
+                None
+            }
         }
         Err(error) => return Err(error),
+    };
+    if let Some(root) = stock_root {
+        super::simulator_genesis::complete(store, root, peer_height, rpc)?;
     }
     let root = store.roothash();
     if genesis.state_root.is_some_and(|r| r != root) {
         return Err("genesis state root mismatch".into());
     }
-    let balances = tree_keys(&store.balance)
-        .into_iter()
-        .filter_map(|k| store.balance.get(&k).map(|v| (k, v)))
-        .collect();
-    store.genesis_snapshot = Some((balances, vec![]));
+    let rows = |tree: &dero_crypto::graviton::Tree| {
+        tree_keys(tree)
+            .into_iter()
+            .filter_map(|k| tree.get(&k).map(|v| (k, v)))
+            .collect()
+    };
+    store.genesis_snapshot = Some((rows(&store.balance), rows(&store.sc_meta)));
     store.blocks.push((genesis.block, vec![]));
     store.txids.push(vec![]);
     store.raw_txs.push(vec![]);
@@ -248,6 +294,11 @@ fn advance(
     simulator: bool,
 ) -> Result<u64, String> {
     let mut count = 0;
+    let stock = simulator
+        && store
+            .blocks
+            .first()
+            .is_some_and(|(b, _)| super::simulator_genesis::matches_stock_genesis(b));
     for height in store.height + 1..=target {
         let PeerBlock { block, state_root } = fetch_block(rpc, height)?;
         let parent = store
@@ -274,22 +325,47 @@ fn advance(
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .unzip();
-        apply_complete(store, block, txs, raws, state_root)?;
+        let root = match state_root {
+            None if stock => Some(super::simulator_genesis::native_state_root(&block, rpc)?),
+            other => other,
+        };
+        let migration = if stock
+            && store.roothashes.first() == Some(&super::simulator_genesis::DELAYED_STATE_ROOT)
+            && store.sc_meta.get(&migration_id()).is_none()
+        {
+            super::simulator_genesis::observed_migration(height, rpc)?
+        } else {
+            None
+        };
+        apply_complete(store, block, txs, raws, root, migration)?;
         count += 1;
     }
     Ok(count)
 }
 
+fn migration_id() -> Hash {
+    let mut id = [0; 32];
+    id[31] = 2;
+    id
+}
+
 fn apply_complete(
     store: &mut ChainStore,
     block: Block,
-    txs: Vec<Transaction>,
+    mut txs: Vec<Transaction>,
     raws: Vec<Vec<u8>>,
     state_root: Option<Hash>,
+    migration: Option<(dero_crypto::graviton::Tree, Vec<u8>)>,
 ) -> Result<(), String> {
     verify_body_commitment(&block, &raws)?;
+    store.bind_reference_rings(&mut txs)?;
     let height = block.height;
     let (mut balance, mut meta) = (store.balance.clone(), store.sc_meta.clone());
+    let mut prior = std::borrow::Cow::Borrowed(&store.sc_data_trees);
+    if let Some((tree, flags_and_root)) = migration {
+        meta.put(&migration_id(), &flags_and_root);
+        prior.to_mut().insert(migration_id(), tree);
+    }
     let (_, b, m, data) = chain::add_complete_block(
         &mut balance,
         &mut meta,
@@ -299,7 +375,7 @@ fn apply_complete(
         false,
         store.k0_floor,
         store.hf4_activation_height,
-        &store.sc_data_trees,
+        prior.as_ref(),
     )?;
     let root = std::array::from_fn(|i| b[i] ^ m[i]);
     if state_root.is_some_and(|expected| expected != root) {
@@ -415,7 +491,12 @@ pub(super) fn apply_p2p_empty(
         if !block.tx_hashes.is_empty() {
             return Err("transaction-bearing block requires transaction bodies".into());
         }
-        apply_complete(store, block, vec![], vec![], None)
+        if store.roothashes.first() == Some(&super::simulator_genesis::DELAYED_STATE_ROOT)
+            && store.sc_meta.get(&migration_id()).is_none()
+        {
+            return Err("use HTTP sync to verify simulator contract activation".into());
+        }
+        apply_complete(store, block, vec![], vec![], None, None)
     }))
     .map_err(|_| "unsupported P2P block or transition".to_string())
     .and_then(|r| r);
@@ -448,7 +529,39 @@ fn sync_inner(
         .unwrap_or(&info["height"])
         .as_u64()
         .ok_or("missing peer topoheight")?;
+    // Older simulator checkpoints could retain the same block IDs while
+    // omitting the stock genesis accounts. Rebuild in a separate store.
+    let stock_genesis = simulator
+        && store
+            .blocks
+            .first()
+            .is_some_and(|(block, _)| super::simulator_genesis::matches_stock_genesis(block));
+    let repair_genesis = stock_genesis
+        && !store
+            .roothashes
+            .first()
+            .is_some_and(super::simulator_genesis::is_known_state_root);
+    if stock_genesis && !repair_genesis {
+        // This simulator uses the same genesis header for different initial
+        // contract sets. Agree on its state before extending a saved chain.
+        let remote = fetch_block(rpc, 0)?;
+        if remote.block.get_hash() != store.blocks[0].0.get_hash() {
+            return Err("peer genesis differs from configured chain".into());
+        }
+        let root = match remote.state_root {
+            Some(root) => root,
+            None => super::simulator_genesis::native_state_root(&remote.block, rpc)?,
+        };
+        if store.roothashes.first() != Some(&root) {
+            return Err("peer simulator genesis state differs from checkpoint".into());
+        }
+    }
     if peer_height < store.height {
+        if repair_genesis {
+            return Err(
+                "peer is behind the saved checkpoint and cannot rebuild simulator state".into(),
+            );
+        }
         return Ok(0);
     }
     let target = if limit == 0 {
@@ -457,10 +570,16 @@ fn sync_inner(
         store.height.saturating_add(limit).min(peer_height)
     };
     if let Some((tip, _)) = store.blocks.last() {
-        if fetch_block(rpc, store.height)?.block.get_hash() == tip.get_hash()
+        if !repair_genesis
+            && fetch_block(rpc, store.height)?.block.get_hash() == tip.get_hash()
             && store.contract_views.is_complete()
         {
-            return advance(rpc, store, target, simulator);
+            match advance(rpc, store, target, simulator) {
+                // A checkpoint written by a previous release may have kept
+                // only the tip. Reconstruct its missing history in a new store.
+                Err(err) if err == REFERENCE_STATE_UNAVAILABLE => (),
+                outcome => return outcome,
+            }
         }
     }
     let genesis = fetch_block(rpc, 0)?;
@@ -474,7 +593,7 @@ fn sync_inner(
     let mut next = ChainStore::new(simulator);
     next.k0_floor = store.k0_floor;
     next.hf4_activation_height = store.hf4_activation_height;
-    seed(rpc, &mut next, genesis)?;
+    seed(rpc, &mut next, genesis, simulator, peer_height)?;
     let applied = advance(rpc, &mut next, target, simulator)?;
     if fetch_block(rpc, target)?.block.get_hash() != next.blocks.last().unwrap().0.get_hash() {
         return Err("peer branch changed while rebuilding state".into());
@@ -576,6 +695,8 @@ mod tests {
                     block: blocks[0].clone(),
                     state_root: None,
                 },
+                true,
+                1,
             )
         };
         assert!(run(Err(format!(

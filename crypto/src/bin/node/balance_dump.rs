@@ -85,6 +85,21 @@ fn trees_at(store: &ChainStore, height: u64) -> Option<(&Tree, &Tree)> {
         .map(|(_, _, balance, meta)| (balance, meta))
 }
 
+pub(super) fn account_tree_at(
+    store: &ChainStore,
+    height: u64,
+) -> Result<std::borrow::Cow<'_, Tree>, String> {
+    if let Some((accounts, _)) = trees_at(store, height) {
+        return Ok(std::borrow::Cow::Borrowed(accounts));
+    }
+    if height == 0 {
+        if let Some((rows, _)) = &store.genesis_snapshot {
+            return tree("BALANCE_TREE", rows).map(std::borrow::Cow::Owned);
+        }
+    }
+    Err("balance snapshot unavailable at requested height".into())
+}
+
 pub(super) fn get(store: &ChainStore, params: &Value) -> Result<Value, String> {
     let height = match params.get("height") {
         None => 0,

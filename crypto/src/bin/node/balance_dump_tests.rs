@@ -80,8 +80,23 @@ fn exact_dump_before_and_after_checkpoint_restart() {
     restored.load(dir.to_str().unwrap()).unwrap();
     let restored = Arc::new(Mutex::new(restored));
     assert_eq!(call(&restored, json!(0)), first);
+    assert_eq!(call(&restored, json!(1)), middle);
     assert_eq!(call(&restored, json!(2)), tip);
-    for unavailable in [json!(1), json!(3), json!(-1), json!("2")] {
+    let history = checkpoint::active(&dir)
+        .unwrap()
+        .join("account-history.json");
+    let original_history = std::fs::read(&history).unwrap();
+    let mut broken: Value = serde_json::from_slice(&original_history).unwrap();
+    broken[1][0][2][hex::encode(b"account")] = json!(hex::encode(b"other"));
+    std::fs::write(&history, serde_json::to_vec(&broken).unwrap()).unwrap();
+    assert_eq!(
+        ChainStore::new(true)
+            .load(dir.to_str().unwrap())
+            .unwrap_err(),
+        "account history root mismatch"
+    );
+    std::fs::write(&history, original_history).unwrap();
+    for unavailable in [json!(3), json!(-1), json!("2")] {
         assert!(call(&restored, unavailable)["error"].is_object());
     }
 

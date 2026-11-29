@@ -207,66 +207,34 @@ fn insert_child(
     }
 }
 
-/// Recursively fetch a value by keyhash (Go inner.Get).
-fn node_get(node: &Node, keyhash: &[u8; 32]) -> Option<Vec<u8>> {
-    match node {
-        Node::Leaf {
-            keyhash: lkh,
-            value,
-            ..
-        } => {
-            if lkh == keyhash {
-                Some(value.clone())
-            } else {
-                None
+// Go graviton special.go GetKeyValue. Return the number of edges from the
+// root and verify every supplied prefix byte even when a leaf is reached early.
+fn lookup<'a>(mut node: &'a Node, prefix: &[u8]) -> Option<(usize, &'a [u8], &'a [u8])> {
+    if prefix.is_empty() || prefix.len() > 32 {
+        return None;
+    }
+    let mut hash = [0u8; 32];
+    hash[..prefix.len()].copy_from_slice(prefix);
+    let mut depth = 0;
+    loop {
+        match node {
+            Node::Leaf {
+                keyhash,
+                key,
+                value,
+            } => {
+                return keyhash.starts_with(prefix).then_some((depth, key, value));
             }
-        }
-        Node::Inner { bit, left, right } => {
-            if is_bit_set(keyhash, *bit) {
-                match right {
-                    Some(r) => node_get(r, keyhash),
-                    None => None,
+            Node::Inner { bit, left, right } => {
+                if depth > prefix.len() * 8 {
+                    return None;
                 }
-            } else {
-                match left {
-                    Some(l) => node_get(l, keyhash),
-                    None => None,
-                }
+                node = if is_bit_set(&hash, *bit) { right } else { left }.as_deref()?;
+                depth += 1;
             }
         }
     }
 }
-
-/// Fetch (key, value) by keyhash, descending at most `max_bit` bits.
-/// Mirrors Go inner.GetKeyValue with valid_bit_count = max_bit: when the
-/// trie depth reaches max_bit we return the leaf found there.
-fn node_get_kv_prefix(node: &Node, keyhash: &[u8; 32], max_bit: u8) -> Option<(Vec<u8>, Vec<u8>)> {
-    match node {
-        Node::Leaf { key, value, .. } => Some((key.clone(), value.clone())),
-        Node::Inner { bit, left, right } => {
-            if *bit >= max_bit {
-                // Go: used_bit_count > valid_bit_count → return current node
-                // (a leaf here). Inner at depth == max_bit with both children
-                // sharing the prefix is ambiguous; Go's dead-end logic returns
-                // ErrNotFound. We return None for non-leaf.
-                return None;
-            }
-            if is_bit_set(keyhash, *bit) {
-                match right {
-                    Some(r) => node_get_kv_prefix(r, keyhash, max_bit),
-                    None => None,
-                }
-            } else {
-                match left {
-                    Some(l) => node_get_kv_prefix(l, keyhash, max_bit),
-                    None => None,
-                }
-            }
-        }
-    }
-}
-
-/// Recursively fetch a value by keyhash (Go inner.Get).
 
 /// Go inner.Delete: returns (empty, changed). Replicates the single-leaf
 /// child collapse (isOnlyChildleaf).
@@ -410,22 +378,18 @@ impl Tree {
         inner_insert(&mut self.root, key, &kh, value);
     }
 
-    /// Go GetKeyValueFromHash: look up by KEYHASH, return (key, value).
-    /// Only the first `keyhash.len()*8` bits are walked (Go valid_bit_count =
-    /// len*8) — so a 16-byte keyhash descends 128 bits and returns the leaf
-    /// sharing that prefix, without checking the full hash.
+    /// Go GetKeyValueFromHash, including the leaf's digest prefix check.
     pub fn get_key_value_from_hash(&self, keyhash: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-        if keyhash.is_empty() || keyhash.len() > 32 {
-            return None;
-        }
-        let mut h = [0u8; 32];
-        h[..keyhash.len()].copy_from_slice(&keyhash);
-        node_get_kv_prefix(&self.root, &h, (keyhash.len() * 8) as u8)
+        lookup(&self.root, keyhash).map(|(_, k, v)| (k.to_vec(), v.to_vec()))
+    }
+
+    /// Go GetKeyValueFromKey, including the leaf depth exposed by GetEncryptedBalance.
+    pub fn get_with_bits(&self, key: &[u8]) -> Option<(usize, Vec<u8>)> {
+        lookup(&self.root, &sum(key)).map(|(bits, _, value)| (bits, value.to_vec()))
     }
 
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let kh = sum(key);
-        node_get(&self.root, &kh)
+        self.get_with_bits(key).map(|(_, value)| value)
     }
 
     pub fn delete(&mut self, key: &[u8]) {

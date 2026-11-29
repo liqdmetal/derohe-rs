@@ -11,7 +11,7 @@
 //!
 //! Clean-room: written from the reference source, not copied.
 
-use crate::bulletproof::parity;
+use crate::bulletproof::{parity, Statement};
 use crate::curve::decode_compressed;
 use crate::elgamal::ElGamal;
 use crate::graviton::Tree;
@@ -166,6 +166,84 @@ fn elgamal_zero(key: &G1Projective) -> ElGamal {
     ElGamal::new(*key, crate::hash_to_point::base_g())
 }
 
+// The wire carries a fixed-width digest prefix for each commitment.
+fn ring_pointers(st: &Statement) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    let ring = st.c.len();
+    if ring == 0 {
+        return Err("empty ring".into());
+    }
+    if st.pointers.is_empty() && st.publickeylist.len() == ring {
+        // Locally constructed transactions serialize the keys using the default bpp.
+        let width = usize::from(st.bpp());
+        let mut pointers = Vec::with_capacity(ring * width);
+        for pk in &st.publickeylist {
+            let digest = crate::graviton::sum(&crate::curve::encode_compressed(pk));
+            pointers.extend_from_slice(&digest[..width]);
+        }
+        return Ok(std::borrow::Cow::Owned(pointers));
+    }
+    let width = st.pointers.len() / ring;
+    if !(1..=32).contains(&width) || st.pointers.len() != width * ring {
+        return Err("invalid ring pointer width".into());
+    }
+    Ok(std::borrow::Cow::Borrowed(&st.pointers))
+}
+
+fn pointer_account(tree: &Tree, pointer: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    tree.get_key_value_from_hash(pointer)
+        .filter(|(key, _)| key.len() == 33)
+}
+
+/// Resolve every native wire ring at the transaction's referenced snapshot.
+/// The caller checks BLID, statement root and proof independently. The bound
+/// keys are execution metadata and do not change the transaction bytes or ID.
+pub fn bind_native_ring_members(tx: &mut Transaction, reference: &Tree) -> Result<(), String> {
+    for payload in tx.payloads.iter_mut().filter(|p| p.scid == [0; 32]) {
+        payload.statement.publickeylist = resolve_native_ring(&payload.statement, reference)?;
+    }
+    Ok(())
+}
+
+fn resolve_native_ring(st: &Statement, reference: &Tree) -> Result<Vec<G1Projective>, String> {
+    let pointers = ring_pointers(st)?;
+    let width = pointers.len() / st.c.len();
+    pointers
+        .chunks_exact(width)
+        .enumerate()
+        .map(|(i, pointer)| {
+            let (key, _) = pointer_account(reference, pointer).ok_or_else(|| {
+                format!("native ring member {i} missing from reference balance tree")
+            })?;
+            decode_compressed(&key).map_err(|e| format!("invalid native ring member {i}: {e}"))
+        })
+        .collect()
+}
+
+fn signer_payload(tx: &Transaction) -> Option<&AssetPayload> {
+    tx.payloads
+        .iter()
+        .find(|p| p.scid == [0; 32] && p.statement.c.len() == 2)
+}
+
+fn signer_index(payload: &AssetPayload) -> Result<usize, String> {
+    let proof = payload
+        .proof
+        .as_ref()
+        .filter(|p| p.f.length() > 0)
+        .ok_or("native two-member ring has no proof parity")?;
+    Ok(usize::from(!parity(proof)))
+}
+
+/// Go Extract_signer for a confirmed transaction. A native two-member ring
+/// discloses one signer. All other rings give the DVM its unknown identity.
+pub fn native_sc_signer(tx: &Transaction, reference: &Tree) -> Result<[u8; 33], String> {
+    let Some(p) = signer_payload(tx) else {
+        return Ok([0; 33]);
+    };
+    let keys = resolve_native_ring(&p.statement, reference)?;
+    Ok(crate::curve::encode_compressed(&keys[signer_index(p)?]))
+}
+
 /// process_transaction — apply a tx's balance changes to the state trees.
 /// Returns the fees the tx pays. `changed` holds the SC data trees (keyed by
 /// SCID); the main balance tree is passed separately. `simulator` enables
@@ -178,10 +256,22 @@ pub fn process_transaction(
     height: u64,
     simulator: bool,
 ) -> u64 {
+    process_transaction_checked(changed, tx, balance_tree, height, simulator)
+        .expect("invalid transaction balance transition")
+}
+
+fn process_transaction_checked(
+    changed: &mut std::collections::HashMap<[u8; 32], Tree>,
+    tx: &Transaction,
+    balance_tree: &mut Tree,
+    height: u64,
+    simulator: bool,
+) -> Result<u64, String> {
     match tx.tx_type {
         TX_REGISTRATION => {
             // register the address with a zero (or mainnet-early) balance
-            let key = decode_compressed(&tx.miner_address).expect("registration address invalid");
+            let key = decode_compressed(&tx.miner_address)
+                .map_err(|e| format!("invalid registration address: {e}"))?;
             let mut balance = elgamal_zero(&key);
             if simulator {
                 balance = balance.plus(&be32(100000000)); // testnet/simulator bonus
@@ -193,24 +283,36 @@ pub fn process_transaction(
                 balance,
             };
             balance_tree.put(&tx.miner_address, &nb.serialize());
-            0 // registration pays no fees
+            Ok(0) // registration pays no fees
         }
         TX_BURN | TX_NORMAL | TX_SC => {
             for payload in &tx.payloads {
                 let scid_zero = payload.scid.iter().all(|&b| b == 0);
-                let proof_parity = payload.proof.as_ref().map(|p| parity(p)).unwrap_or(false);
+                let proof_parity = payload
+                    .proof
+                    .as_ref()
+                    .filter(|p| p.f.length() > 0)
+                    .map(parity);
+                if scid_zero
+                    && payload.statement.c.len() == 2
+                    && tx.tx_type == TX_SC
+                    && proof_parity.is_none()
+                {
+                    return Err("native two-member ring has no proof parity".into());
+                }
+                let proof_parity = proof_parity.unwrap_or(false);
                 if scid_zero {
-                    process_payload(balance_tree, None, payload, proof_parity, height);
+                    process_payload(balance_tree, None, payload, proof_parity, height)?;
                 } else {
                     let tree: &mut Tree = changed
                         .get_mut(&payload.scid)
-                        .expect("SC tree not in cache");
-                    process_payload(tree, Some(balance_tree), payload, proof_parity, height);
+                        .ok_or("SC tree not in cache")?;
+                    process_payload(tree, Some(balance_tree), payload, proof_parity, height)?;
                 }
             }
-            tx_fees(tx)
+            Ok(tx_fees(tx))
         }
-        _ => panic!("unknown transaction, do not know how to process it"),
+        _ => Err("unknown transaction type".into()),
     }
 }
 
@@ -222,37 +324,45 @@ fn process_payload(
     payload: &AssetPayload,
     parity: bool,
     height: u64,
-) {
+) -> Result<(), String> {
     let st = &payload.statement;
-    let bpp = st.bpp() as usize;
-    let ring = st.pointers.len() / bpp;
-    for i in 0..ring {
-        let key_pointer = &st.pointers[i * bpp..(i + 1) * bpp];
-        let (key_compressed, balance_serialized) = match tree.get_key_value_from_hash(key_pointer) {
+    let pointers = ring_pointers(st)?;
+    let width = pointers.len() / st.c.len();
+    let binding = !st.publickeylist.is_empty() && balance_tree.is_none();
+    if binding && st.publickeylist.len() != st.c.len() {
+        return Err("incomplete native ring binding".into());
+    }
+    for (i, pointer) in pointers.chunks_exact(width).enumerate() {
+        let account = if binding {
+            // Identity came from the referenced snapshot. Read its *current* balance.
+            let key = crate::curve::encode_compressed(&st.publickeylist[i]);
+            if !crate::graviton::sum(&key).starts_with(pointer) {
+                return Err(format!(
+                    "native ring member {i} conflicts with wire pointer"
+                ));
+            }
+            tree.get(&key).map(|v| (key.to_vec(), v))
+        } else {
+            pointer_account(tree, pointer)
+        };
+        let (key_compressed, balance_serialized) = match account {
             Some(kv) => kv,
             None => {
-                // SC trees fall back to the main balance tree, init zero
-                let kv = balance_tree
-                    .expect("balance tree fallback needed")
-                    .get_key_value_from_hash(key_pointer)
-                    .unwrap_or_else(|| panic!("balance not obtained"));
-                let key = decode_compressed(&kv.0).expect("bad key");
+                let fallback = balance_tree
+                    .ok_or_else(|| format!("native ring member {i} missing from balance tree"))?;
+                let (key, _) = pointer_account(fallback, pointer).ok_or_else(|| {
+                    format!("asset ring member {i} missing from both balance trees")
+                })?;
+                let pk = decode_compressed(&key).map_err(|e| format!("invalid ring key: {e}"))?;
                 let nb = crate::balance_serdes::NonceBalance {
                     nonce_height: 0,
-                    balance: elgamal_zero(&key),
+                    balance: elgamal_zero(&pk),
                 };
-                (kv.0.clone(), nb.serialize())
+                (key, nb.serialize())
             }
         };
-        let mut nb = match crate::balance_serdes::NonceBalance::deserialize(&balance_serialized) {
-            Ok(n) => n,
-            Err(_) => {
-                // token (SC-asset) trees store 8-byte u64 asset values, not
-                // NonceBalances — skip non-conforming leaves (the reference
-                // reads SC asset values via LoadSCAssetValue instead)
-                continue;
-            }
-        };
+        let mut nb = crate::balance_serdes::NonceBalance::deserialize(&balance_serialized)
+            .map_err(|e| format!("invalid balance for ring member {i}: {e}"))?;
         // homomorphic addition of changes: C[i] (Left), D (Right)
         let echanges = construct_elgamal(&st.c[i], &st.d);
         nb.balance = nb.balance.add(&echanges);
@@ -261,6 +371,7 @@ fn process_payload(
         }
         tree.put(&key_compressed, &nb.serialize());
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -494,18 +605,22 @@ pub fn process_transaction_sc(
     let scid;
     let incoming_value: std::collections::HashMap<[u8; 32], u64> =
         tx.payloads.iter().map(|p| (p.scid, p.burn_value)).collect();
-    // signer: first ring member of the first zero-scid payload
-    let signer: [u8; 33] = tx
-        .payloads
-        .iter()
-        .find(|p| p.scid.iter().all(|&b| b == 0))
-        .and_then(|p| p.statement.publickeylist.first())
-        .map(|pk| {
-            let mut s = [0u8; 33];
-            s.copy_from_slice(&crate::curve::encode_compressed(pk));
-            s
-        })
-        .unwrap_or([0u8; 33]);
+    let signer = match signer_payload(tx) {
+        Some(p) if p.statement.publickeylist.len() == 2 => {
+            // Block replay has checked the complete binding during the balance transition.
+            let i = signer_index(p)?;
+            let key = crate::curve::encode_compressed(&p.statement.publickeylist[i]);
+            let pointers = ring_pointers(&p.statement)?;
+            let width = pointers.len() / 2;
+            if !crate::graviton::sum(&key).starts_with(&pointers[i * width..(i + 1) * width])
+                || balance_tree.get(&key).is_none()
+            {
+                return Err("native signer binding conflicts with balance tree".into());
+            }
+            key
+        }
+        _ => native_sc_signer(tx, balance_tree)?,
+    };
 
     use crate::sc::{
         execute_sc_function, process_external, read_sc, sanity_check_external_transfers,
@@ -729,7 +844,7 @@ pub fn add_complete_block(
         trees: std::collections::HashMap::new(),
     };
     for tx in txs {
-        fees += process_transaction(&mut sc_data, tx, balance_tree, height, true);
+        fees += process_transaction_checked(&mut sc_data, tx, balance_tree, height, true)?;
         if tx.tx_type == TX_SC {
             let blid = bl.get_hash();
             let _ = process_transaction_sc(

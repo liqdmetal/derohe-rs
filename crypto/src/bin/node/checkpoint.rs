@@ -36,6 +36,7 @@ pub(super) fn write(
         "genesis.json",
         "blocks.jsonl",
         "contract-views.json",
+        "account-history.json",
         "height",
     ] {
         fs::OpenOptions::new()

@@ -137,6 +137,18 @@ pub(super) fn get(
                 .ok_or(INCONSISTENT)?;
             let tx = bodies.get(slot).ok_or(INCONSISTENT)?;
             let mut row = verified_row(st, tx, raw, id, simulator)?;
+            if let Some(reference) = tx
+                .payloads
+                .first()
+                .and_then(|p| st.balance_at_roothash(&p.statement.roothash))
+            {
+                if let Ok(key) = dero_crypto::chain::native_sc_signer(tx, reference) {
+                    if key != [0; 33] {
+                        row["signer"] = json!(compressed_to_address_for_network(&key, !simulator)
+                            .map_err(|_| INCONSISTENT)?);
+                    }
+                }
+            }
             row["block_height"] = json!(topo);
             row["valid_block"] = json!(hex::encode(block.get_hash()));
             rows.insert(*id, row);

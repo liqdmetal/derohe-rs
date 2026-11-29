@@ -34,7 +34,9 @@ pub(super) fn get_sc(store: &ChainStore, params: &Value) -> Result<Value, String
         .contract_views
         .get(topo as u64, block.get_hash(), &scid)?;
     let Some(tree) = tree else {
-        return Ok(json!({"status":"SC not installed", "scid":text, "balance":0}));
+        let mut result = json!({"status":"OK","code":"","balance":0});
+        requested_values(&Tree::new("empty"), params, &mut result)?;
+        return Ok(result);
     };
     let balance = match tree.get(&[0; 32]) {
         None => 0,
@@ -86,6 +88,11 @@ pub(super) fn get_sc(store: &ChainStore, params: &Value) -> Result<Value, String
         result["uint64keys"] = Value::Object(uints);
         result["balances"] = Value::Object(balances);
     }
+    requested_values(tree, params, &mut result)?;
+    Ok(result)
+}
+
+fn requested_values(tree: &Tree, params: &Value, result: &mut Value) -> Result<(), String> {
     for (input, output) in [
         ("keysstring", "valuesstring"),
         ("keysuint64", "valuesuint64"),
@@ -109,7 +116,7 @@ pub(super) fn get_sc(store: &ChainStore, params: &Value) -> Result<Value, String
     {
         return Err("keysbytes lookup is unsupported".into());
     }
-    Ok(result)
+    Ok(())
 }
 
 fn json_value(v: &Variable) -> Value {

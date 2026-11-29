@@ -35,16 +35,22 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
+#[path = "node/account_history.rs"]
+mod account_history;
 #[path = "node/balance_dump.rs"]
 mod balance_dump;
 #[path = "node/block_rpc.rs"]
 mod block_rpc;
 #[path = "node/checkpoint.rs"]
 mod checkpoint;
+#[path = "node/encrypted_balance.rs"]
+mod encrypted_balance;
 #[path = "node/sc_rpc.rs"]
 mod sc_rpc;
 #[path = "node/sc_views.rs"]
 mod sc_views;
+#[path = "node/simulator_genesis.rs"]
+mod simulator_genesis;
 #[path = "node/tx_rpc.rs"]
 mod tx_rpc;
 
@@ -166,6 +172,7 @@ impl ChainStore {
         }
         balance_dump::save(self, std::path::Path::new(dir))?;
         self.contract_views.save(std::path::Path::new(dir))?;
+        account_history::save(self, std::path::Path::new(dir))?;
         // height
         std::fs::write(format!("{dir}/height"), self.height.to_string())
             .map_err(|e| format!("write height: {e}"))?;
@@ -350,6 +357,7 @@ impl ChainStore {
             return Err("legacy checkpoint has contract metadata without contract data; resync using a fresh --data-dir".into());
         }
         self.genesis_snapshot = balance_dump::load(self, dir)?;
+        self.recent = account_history::load(self, dir)?;
         self.snapshot();
         Ok(self.blocks.len() as u64)
     }
@@ -379,6 +387,41 @@ impl ChainStore {
             .rev()
             .find(|(_, r, _, _)| r == rh)
             .map(|(_, _, b, _)| b)
+    }
+
+    fn bind_reference_rings(&self, transactions: &mut [Transaction]) -> Result<(), String> {
+        for tx in transactions {
+            let Some(first) = tx.payloads.first() else {
+                continue;
+            };
+            let root = first.statement.roothash;
+            if tx.payloads.iter().any(|p| p.statement.roothash != root) {
+                return Err("payloads reference different state roots".into());
+            }
+            let index = usize::try_from(tx.height)
+                .ok()
+                .filter(|&i| {
+                    self.blocks
+                        .get(i)
+                        .is_some_and(|(b, _)| b.get_hash() == tx.blid)
+                })
+                .or_else(|| {
+                    self.blocks
+                        .iter()
+                        .rposition(|(b, _)| b.get_hash() == tx.blid)
+                })
+                .ok_or("transaction references a block outside the canonical chain")?;
+            if self.roothashes.get(index) != Some(&root) {
+                return Err(format!(
+                    "transaction reference state root mismatch at {index}"
+                ));
+            }
+            let tree = self
+                .balance_at_roothash(&root)
+                .ok_or(sc_sync::REFERENCE_STATE_UNAVAILABLE)?;
+            chain::bind_native_ring_members(tx, tree)?;
+        }
+        Ok(())
     }
 
     fn roothash(&self) -> [u8; 32] {
@@ -959,36 +1002,11 @@ fn handle_rpc(
             }
         }
         "DERO.GetInfo" | "get_info" | "getinfo" => block_rpc::info(&st, miner.simulator),
-        "DERO.GetEncryptedBalance" => {
-            // {address, scid, topoheight} -> the NonceBalance serialization
-            // from the node's own balance tree (pointer = blake2s(addr)[:3])
-            let addr = params["address"].as_str().unwrap_or("");
-            let comp = match dero_crypto::rpc_addr::address_to_compressed(addr) {
-                Ok(c) => c,
-                Err(_) => return json_err_id(-32000, "bad address", id),
-            };
-            let kh = dero_crypto::graviton::sum(&comp);
-            let status = match st.balance.get_key_value_from_hash(&kh[..3]) {
-                Some((_k, v)) => {
-                    serde_json::json!({
-                        "data": hex::encode(&v),
-                        "status": "OK",
-                        "topoheight": st.height as i64,
-                        "height": st.height,
-                        "treehash": hex::encode(st.roothash()),
-                        "blockhash": st.blocks.last().map(|(b, _)| hex::encode(b.get_hash())).unwrap_or_default(),
-                    })
-                }
-                None => serde_json::json!({
-                    "data": "",
-                    "status": "Account Unregistered",
-                    "topoheight": st.height as i64,
-                    "height": st.height,
-                    "treehash": hex::encode(st.roothash()),
-                    "blockhash": st.blocks.last().map(|(b, _)| hex::encode(b.get_hash())).unwrap_or_default(),
-                }),
-            };
-            status
+        "DERO.GetEncryptedBalance" | "getencryptedbalance" => {
+            match encrypted_balance::get(&st, &params) {
+                Ok(result) => result,
+                Err(e) => return json_err_id(-32000, &e, id),
+            }
         }
         "DERO.GetRandomAddress" => {
             // serve the registered addresses (tree keys -> bech32); return
@@ -1716,8 +1734,6 @@ fn main() {
     let p2p2 = p2p_peers_arc.clone();
     let live_peers = Arc::new(Mutex::new(Vec::<String>::new()));
     let live2 = live_peers.clone();
-    std::thread::spawn(move || serve(port, s2, m2, m3, p2, p2p2, live2));
-
     // sync from peer (incremental: only pulls blocks above our height;
     // --max-sync caps the initial sync for soak testing)
     {
@@ -1736,6 +1752,9 @@ fn main() {
             }
         }
     }
+
+    // Publish RPC state only after checking or rebuilding the loaded checkpoint.
+    std::thread::spawn(move || serve(port, s2, m2, m3, p2, p2p2, live2));
 
     // P2P: serve the real DERO peer protocol (block sync + tx propagation)
     if p2p_port > 0 {
@@ -1837,7 +1856,7 @@ fn main() {
             let mp = mempool.lock().unwrap();
             let mut blk = miner.build_block(&st, &mp, ts);
             // pull the included txs' blobs out of the mempool BEFORE dropping
-            let txs: Vec<Transaction> = blk
+            let mut txs: Vec<Transaction> = blk
                 .tx_hashes
                 .iter()
                 .filter_map(|h| mp.txs.get(h).cloned())
@@ -1847,6 +1866,10 @@ fn main() {
                 .iter()
                 .filter_map(|h| mp.raw.get(h).cloned())
                 .collect();
+            if let Err(e) = st.bind_reference_rings(&mut txs) {
+                eprintln!("cannot resolve transaction reference: {e}");
+                continue;
+            }
             // remove included txs from the mempool (they're now in the block)
             let included: Vec<[u8; 32]> = blk.tx_hashes.clone();
             drop(mp);
