@@ -15,6 +15,7 @@ use crate::bulletproof::parity;
 use crate::curve::decode_compressed;
 use crate::elgamal::ElGamal;
 use crate::graviton::Tree;
+use crate::rpc_args::{ArgValue, SC_ID};
 use crate::transaction::{AssetPayload, Transaction, TX_BURN, TX_NORMAL, TX_REGISTRATION, TX_SC};
 
 use ark_bn254::G1Projective;
@@ -26,6 +27,41 @@ pub const BPP_MAINNET: u8 = 3;
 // transaction_execute.go
 const REWARD_REDUCTION_INTERVAL: u64 = 210000 * 600 / BLOCK_TIME; // 7,000,000
 const BASE_REWARD: u64 = (41 * 100000 * BLOCK_TIME) / 600; // 123,000
+
+/// Refuse the reserved HF4 claim endpoint after activation until claim proof
+/// verification and atomic settlement are implemented. `None` means
+/// unscheduled; the simulator/testnet currently activates at genesis.
+pub fn validate_hf4_claim_call(
+    tx: &Transaction,
+    height: u64,
+    activation_height: Option<u64>,
+) -> Result<(), &'static str> {
+    const UNAVAILABLE: &str = "HF4 claim settlement is not implemented";
+
+    if tx.tx_type != TX_SC || !activation_height.is_some_and(|activation| height >= activation) {
+        return Ok(());
+    }
+
+    let mut reserved_scid = [0u8; 32];
+    reserved_scid[31] = 3;
+    let reserved_hex = hex::encode(reserved_scid);
+    for arg in tx.scdata.iter() {
+        if arg.name != SC_ID {
+            continue;
+        }
+        match &arg.value {
+            ArgValue::Hash(value) if *value == reserved_scid => return Err(UNAVAILABLE),
+            ArgValue::Str(value)
+                if value.eq_ignore_ascii_case(&reserved_hex)
+                    || value.as_bytes() == reserved_scid.as_slice() =>
+            {
+                return Err(UNAVAILABLE);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
 
 /// Bitcoin-style block subsidy, halved every interval.
 pub fn calc_block_reward(height: u64) -> u64 {
@@ -273,6 +309,151 @@ mod tests {
         .unwrap();
         assert!(!contract_uses_signer(&sc));
     }
+
+    fn hf4_test_tx(tx_type: u64, name: &str, value: ArgValue) -> Transaction {
+        Transaction {
+            version: 1,
+            source_network: 0,
+            dest_network: 0,
+            tx_type,
+            value: 0,
+            miner_address: [0u8; 33],
+            c: [0u8; 32],
+            s: [0u8; 32],
+            height: 0,
+            blid: [0u8; 32],
+            scdata: crate::rpc_args::Arguments(vec![crate::rpc_args::Argument {
+                name: name.to_string(),
+                data_type: crate::rpc_args::DATA_HASH,
+                value,
+            }]),
+            payloads: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn hf4_reserved_claim_endpoint_matches_reference_shape() {
+        let mut reserved = [0u8; 32];
+        reserved[31] = 3;
+        let lower_hex = hex::encode(reserved);
+        let upper_hex = lower_hex.to_uppercase();
+        let raw_bytes_as_string = String::from_utf8(reserved.to_vec()).unwrap();
+
+        // The Go reference checks the SCID argument's value representation,
+        // not its DataType or the SC entrypoint. Keep that broad match here.
+        for value in [
+            ArgValue::Hash(reserved),
+            ArgValue::Str(lower_hex),
+            ArgValue::Str(upper_hex),
+            ArgValue::Str(raw_bytes_as_string),
+        ] {
+            let tx = hf4_test_tx(TX_SC, SC_ID, value);
+            assert_eq!(
+                validate_hf4_claim_call(&tx, 0, Some(0)),
+                Err("HF4 claim settlement is not implemented")
+            );
+        }
+
+        let wrong_name = hf4_test_tx(TX_SC, "target", ArgValue::Hash(reserved));
+        assert_eq!(validate_hf4_claim_call(&wrong_name, 0, Some(0)), Ok(()));
+
+        let ordinary_scid = hf4_test_tx(TX_SC, SC_ID, ArgValue::Hash([0u8; 32]));
+        assert_eq!(validate_hf4_claim_call(&ordinary_scid, 0, Some(0)), Ok(()));
+
+        let non_sc_tx = hf4_test_tx(TX_NORMAL, SC_ID, ArgValue::Hash(reserved));
+        assert_eq!(validate_hf4_claim_call(&non_sc_tx, 0, Some(0)), Ok(()));
+    }
+
+    #[test]
+    fn active_hf4_claim_guard_does_not_capture_visible_migration_funnel() {
+        // The pre-existing visible Migrate funnel is SCID 00..02; HF4 Claim is
+        // SCID 00..03. Keep every reference representation accepted so this
+        // guard cannot silently broaden from the claim endpoint to both IDs.
+        let mut migration_scid = [0u8; 32];
+        migration_scid[31] = 2;
+        let lower_hex = hex::encode(migration_scid);
+        let raw_bytes_as_string = String::from_utf8(migration_scid.to_vec()).unwrap();
+
+        for value in [
+            ArgValue::Hash(migration_scid),
+            ArgValue::Str(lower_hex.clone()),
+            ArgValue::Str(lower_hex.to_uppercase()),
+            ArgValue::Str(raw_bytes_as_string),
+        ] {
+            let tx = hf4_test_tx(TX_SC, SC_ID, value);
+            assert_eq!(validate_hf4_claim_call(&tx, 0, Some(0)), Ok(()));
+        }
+    }
+
+    #[test]
+    fn hf4_reserved_claim_endpoint_respects_activation() {
+        let mut reserved = [0u8; 32];
+        reserved[31] = 3;
+        let tx = hf4_test_tx(TX_SC, SC_ID, ArgValue::Hash(reserved));
+
+        // Mainnet remains unscheduled; testnet development activates at genesis.
+        assert_eq!(validate_hf4_claim_call(&tx, u64::MAX, None), Ok(()));
+        assert_eq!(validate_hf4_claim_call(&tx, 0, Some(5)), Ok(()));
+        assert_eq!(
+            validate_hf4_claim_call(&tx, 5, Some(5)),
+            Err("HF4 claim settlement is not implemented")
+        );
+        assert_eq!(
+            validate_hf4_claim_call(&tx, 6, Some(5)),
+            Err("HF4 claim settlement is not implemented")
+        );
+    }
+
+    #[test]
+    fn active_hf4_claim_rejection_leaves_block_state_unchanged() {
+        let mut reserved = [0u8; 32];
+        reserved[31] = 3;
+        let claim = hf4_test_tx(TX_SC, SC_ID, ArgValue::Hash(reserved));
+
+        let miner_address = crate::curve::encode_compressed(&crate::hash_to_point::base_g());
+        let mut miner_tx = claim.clone();
+        miner_tx.tx_type = TX_NORMAL;
+        miner_tx.miner_address = miner_address;
+        miner_tx.value = 1;
+        let block = crate::block::Block {
+            major_version: 0,
+            minor_version: 0,
+            timestamp: 0,
+            height: 1,
+            miner_tx,
+            proof: [0; 32],
+            tips: Vec::new(),
+            mini_blocks: Vec::new(),
+            tx_hashes: Vec::new(),
+        };
+
+        let mut balance = Tree::new("balance");
+        balance.put(b"existing-balance", b"must stay byte-identical");
+        let mut sc_meta = Tree::new("sc-meta");
+        sc_meta.put(b"existing-metadata", b"also unchanged");
+        let balance_root = balance.hash();
+        let sc_meta_root = sc_meta.hash();
+
+        let result = add_complete_block(
+            &mut balance,
+            &mut sc_meta,
+            &block,
+            &[claim],
+            1,
+            false,
+            None,
+            Some(0),
+            &std::collections::HashMap::new(),
+        );
+
+        assert_eq!(
+            result.unwrap_err(),
+            "HF4 claim settlement is not implemented"
+        );
+        assert_eq!(balance.hash(), balance_root);
+        assert_eq!(sc_meta.hash(), sc_meta_root);
+        assert!(balance.get(&miner_address).is_none());
+    }
 }
 
 /// process_transaction_sc — SC install/call dispatch (Go
@@ -513,6 +694,7 @@ pub fn add_complete_block(
     height: u64,
     genesis: bool,
     k0_floor: Option<u64>,
+    hf4_activation_height: Option<u64>,
     // accumulated SC data trees from prior blocks — the snapshot source so
     // SC calls can see contracts installed in earlier blocks
     prior_sc_data: &std::collections::HashMap<[u8; 32], Tree>,
@@ -525,6 +707,13 @@ pub fn add_complete_block(
     ),
     String,
 > {
+    // Reject unsupported HF4 claim calls before even the miner-registration
+    // convenience write below. The caller must not retain any partial state
+    // from a block whose claim endpoint cannot be settled.
+    for tx in txs {
+        validate_hf4_claim_call(tx, height, hf4_activation_height)?;
+    }
+
     // ensure the miner is registered (zero balance) so the reward add works
     if !genesis
         && balance_tree

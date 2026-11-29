@@ -58,10 +58,11 @@ struct ChainStore {
     sc_data_trees: HashMap<[u8; 32], Tree>,
     height: u64,
     k0_floor: Option<u64>,
+    hf4_activation_height: Option<u64>,
 }
 
 impl ChainStore {
-    fn new() -> Self {
+    fn new(simulator: bool) -> Self {
         ChainStore {
             blocks: Vec::new(),
             txids: Vec::new(),
@@ -75,6 +76,9 @@ impl ChainStore {
             sc_data_trees: HashMap::new(),
             height: 0,
             k0_floor: Some(0), // simulator: K0 active from height 0
+            // Match the Go HF4 defaults: testnet development at genesis,
+            // mainnet unscheduled until a consensus activation is chosen.
+            hf4_activation_height: if simulator { Some(0) } else { None },
         }
     }
 
@@ -601,6 +605,7 @@ fn sync_from_peer(
             h,
             h == 0,
             store.k0_floor,
+            store.hf4_activation_height,
             &store.sc_data_trees,
         )
         .map_err(|e| format!("h{h}: {e}"))?;
@@ -665,6 +670,7 @@ fn seed_genesis(store: &mut ChainStore, peer: &str) -> Result<(), String> {
     let txs = Vec::new();
     let genesis = true;
     let k0 = store.k0_floor;
+    let hf4_activation_height = store.hf4_activation_height;
     chain::add_complete_block(
         &mut store.balance,
         &mut store.sc_meta,
@@ -673,6 +679,7 @@ fn seed_genesis(store: &mut ChainStore, peer: &str) -> Result<(), String> {
         0,
         genesis,
         k0,
+        hf4_activation_height,
         &store.sc_data_trees,
     )
     .map_err(|e| format!("genesis apply: {e}"))?;
@@ -745,6 +752,9 @@ fn verify_raw_tx(store: &ChainStore, raw: &[u8]) -> Result<[u8; 32], String> {
     let tx = Transaction::deserialize(raw, 2)
         .or_else(|_| Transaction::deserialize(raw, 3))
         .map_err(|e| format!("deserialize: {e}"))?;
+    let candidate_height = store.height.saturating_add(1);
+    chain::validate_hf4_claim_call(&tx, candidate_height, store.hf4_activation_height)
+        .map_err(|e| e.to_string())?;
     let bpp = tx.payloads.first().map(|p| p.statement.bpp()).unwrap_or(2);
     let txid = tx.get_hash(bpp);
     if tx.payloads.is_empty() {
@@ -1780,6 +1790,7 @@ fn p2p_sync_from(
             let txs = Vec::new(); // bodies carry miner tx only in our subset
             let genesis = block.height == 0;
             let k0 = store.k0_floor;
+            let hf4_activation_height = store.hf4_activation_height;
             let ChainStore {
                 balance, sc_meta, ..
             } = store;
@@ -1791,6 +1802,7 @@ fn p2p_sync_from(
                 block.height,
                 genesis,
                 k0,
+                hf4_activation_height,
                 &store.sc_data_trees,
             ) {
                 Ok((_, _, _, sc_data)) => {
@@ -2045,7 +2057,7 @@ fn main() {
     peers.push(peer.clone());
     peers.dedup();
 
-    let store = Arc::new(Mutex::new(ChainStore::new()));
+    let store = Arc::new(Mutex::new(ChainStore::new(simulator)));
     let mempool = Arc::new(Mutex::new(Mempool::new()));
 
     // load persisted state (if any) — skip the genesis re-seed + replay
@@ -2262,6 +2274,7 @@ fn main() {
             sim_miner.solve(&mut blk);
             let genesis = blk.height == 0;
             let k0 = st.k0_floor;
+            let hf4_activation_height = st.hf4_activation_height;
             let ChainStore {
                 balance,
                 sc_meta,
@@ -2276,6 +2289,7 @@ fn main() {
                 blk.height,
                 genesis,
                 k0,
+                hf4_activation_height,
                 sc_data_trees,
             ) {
                 Ok((_, _, _, sc_data)) => {
