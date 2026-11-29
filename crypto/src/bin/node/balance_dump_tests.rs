@@ -47,6 +47,32 @@ fn temp() -> std::path::PathBuf {
 }
 
 #[test]
+fn checkpoint_follows_a_growing_tip_and_retries_a_failed_write() {
+    let dir = temp();
+    let destination = dir.join("follower");
+    let path = destination.to_str().unwrap();
+    let mut chain = ChainStore::new(true);
+    chain.genesis_snapshot = Some((rows(&chain.balance), rows(&chain.sc_meta)));
+    append(&mut chain);
+    chain.checkpoint_tip(path).unwrap();
+    let first = checkpoint::active(&destination).unwrap();
+    chain.checkpoint_tip(path).unwrap();
+    assert_eq!(first, checkpoint::active(&destination).unwrap());
+
+    append(&mut chain);
+    let blocked = dir.join("regular-file");
+    std::fs::write(&blocked, b"not a checkpoint directory").unwrap();
+    assert!(chain.checkpoint_tip(blocked.to_str().unwrap()).is_err());
+    chain.checkpoint_tip(path).unwrap();
+    assert_ne!(first, checkpoint::active(&destination).unwrap());
+    let mut restored = ChainStore::new(true);
+    restored.load(path).unwrap();
+    assert_eq!(restored.height, 1);
+    assert_eq!(restored.roothashes, chain.roothashes);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn exact_dump_before_and_after_checkpoint_restart() {
     let dir = temp();
     let store = Arc::new(Mutex::new(ChainStore::new(true)));

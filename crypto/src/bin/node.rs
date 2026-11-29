@@ -76,6 +76,7 @@ struct ChainStore {
     /// per-SCID SC data trees (code + variables), maintained on SC apply
     sc_data_trees: HashMap<[u8; 32], Tree>,
     contract_views: sc_views::ContractViews,
+    persisted_tip: Option<([u8; 32], [u8; 32])>, // canonical block and state root
     height: u64,
     k0_floor: Option<u64>,
     hf4_activation_height: Option<u64>,
@@ -95,6 +96,7 @@ impl ChainStore {
             token_trees: HashMap::new(),
             sc_data_trees: HashMap::new(),
             contract_views: sc_views::ContractViews::new(),
+            persisted_tip: None,
             height: 0,
             k0_floor: Some(0), // simulator: K0 active from height 0
             // Match the Go HF4 defaults: testnet development at genesis,
@@ -103,8 +105,26 @@ impl ChainStore {
         }
     }
 
-    /// Persist the chain state to `dir` (trees + blocks). Called after each
-    /// applied block. Format: JSON lines (robust, debuggable).
+    /// Write the current generation once. A failed write remains eligible for retry.
+    fn checkpoint_tip(&mut self, dir: &str) -> Result<(), String> {
+        let Some((block, _)) = self.blocks.last() else {
+            return Ok(());
+        };
+        if dir.is_empty() {
+            return Ok(());
+        }
+        let tip = (
+            block.get_hash(),
+            *self.roothashes.last().ok_or("tip state root missing")?,
+        );
+        if self.persisted_tip != Some(tip) {
+            self.save(dir)?;
+            self.persisted_tip = Some(tip);
+        }
+        Ok(())
+    }
+
+    /// Persist the chain state to `dir` (trees and blocks).
     fn save(&self, dir: &str) -> Result<(), String> {
         checkpoint::write(std::path::Path::new(dir), |next| {
             self.save_files(next.to_str().ok_or("invalid checkpoint path")?)
@@ -1670,21 +1690,18 @@ fn main() {
     let mempool = Arc::new(Mutex::new(Mempool::new()));
 
     // load persisted state (if any) — skip the genesis re-seed + replay
-    let loaded = if !data_dir.is_empty() {
+    if !data_dir.is_empty() {
         let mut st = store.lock().unwrap();
         match st.load(&data_dir) {
             Ok(n) => {
                 println!("loaded {n} blocks from {data_dir} (height {})", st.height);
-                n
             }
             Err(e) => {
                 eprintln!("load error: {e}");
                 std::process::exit(1);
             }
         }
-    } else {
-        0
-    };
+    }
 
     // load the persisted mempool
     if !data_dir.is_empty() {
@@ -1745,11 +1762,9 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        // persist after the initial sync if we loaded or synced anything
-        if !data_dir.is_empty() && (loaded > 0 || st.blocks.len() > 1) {
-            if let Err(e) = st.save(&data_dir) {
-                eprintln!("save error: {e}");
-            }
+        if let Err(e) = st.checkpoint_tip(&data_dir) {
+            eprintln!("initial checkpoint error: {e}");
+            std::process::exit(1);
         }
     }
 
@@ -1773,7 +1788,7 @@ fn main() {
     let p4 = p2p_peers_arc.clone();
     let data_dir_loop = data_dir.clone();
     let m_loop = mempool.clone();
-    std::thread::spawn(move || {
+    let sync_thread = std::thread::spawn(move || {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
             let mut st = s3.lock().unwrap();
@@ -1801,6 +1816,9 @@ fn main() {
             }
             // persist the mempool periodically (survives crashes between mines)
             if !data_dir_loop.is_empty() {
+                if let Err(e) = st.checkpoint_tip(&data_dir_loop) {
+                    eprintln!("sync checkpoint error: {e}");
+                }
                 let mp = m_loop.lock().unwrap();
                 if let Err(e) = st.save_mempool(&data_dir_loop, &mp) {
                     eprintln!("save mempool error: {e}");
@@ -1936,7 +1954,7 @@ fn main() {
                     st.txids.push(blk.tx_hashes.clone());
                     st.raw_txs.push(raw_txs); // original wire blobs (bpp-correct)
                     if !data_dir.is_empty() {
-                        if let Err(e) = st.save(&data_dir) {
+                        if let Err(e) = st.checkpoint_tip(&data_dir) {
                             eprintln!("save error: {e}");
                         }
                         // persist the mempool too (after mining, txs removed)
@@ -1956,18 +1974,7 @@ fn main() {
             }
         }
     } else {
-        // idle: keep re-syncing
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            let mut st = store.lock().unwrap();
-            match sync_from_peer(&mut st, &peer, simulator, max_sync) {
-                Ok(n) => {
-                    if n > 0 {
-                        println!("synced {n} new blocks (height {})", st.height);
-                    }
-                }
-                Err(e) => eprintln!("resync error: {e}"),
-            }
-        }
+        // The periodic worker includes the primary peer and checkpoints before releasing the lock.
+        sync_thread.join().expect("peer sync thread stopped");
     }
 }
