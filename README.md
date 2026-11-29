@@ -75,6 +75,21 @@ cd crypto && cargo test --release        # 71 unit tests
 ./crypto/target/release/wallet "<words>" --sc-install "<code>" <daemon>
 ```
 
+### Funded asset calls on the HF4 simulator
+
+The standalone wallet accepts recovery words on standard input when its first argument is `-`.
+Amounts are unsigned atomic units. A contract call can deposit native DERO with
+`--sc-deposit` and one or more distinct issued assets with `--asset-deposit SCID=amount`.
+The wallet adds a native fee leg when the call deposits only an issued asset.
+Use `--arg-string` for contract IDs stored as text, including the all-zero ID for DERO.
+Use `--arg-uint` for numeric contract parameters.
+
+```sh
+wallet - --sc-call "$POOL" AddLiquidity --ringsize 2 --sc-deposit 20000 --asset-deposit "$WRAPPER=10000" "$DAEMON"
+wallet - --sc-call "$POOL" Swap --ringsize 2 --arg-uint mo=9984 --asset-deposit "$WRAPPER=10000" "$DAEMON"
+wallet - --balance --scid "$WRAPPER" --topoheight "$HEIGHT" "$DAEMON"
+```
+
 ## Known issues
 
 - **Multi-string-arg SC calls** — `wallet --sc-call` with several STRING

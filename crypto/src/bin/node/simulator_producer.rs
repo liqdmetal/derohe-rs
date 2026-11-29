@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Opt-in block construction for an isolated, linear DERO simulation chain.
 use super::{
-    sc_sync, simulator_genesis, Block, ChainStore, Mempool, Miner, MiniBlock, Transaction,
+    asset_rings, sc_sync, simulator_genesis, Block, ChainStore, Mempool, Miner, MiniBlock,
+    Transaction,
 };
 use dero_crypto::{
     balance_serdes::NonceBalance, bulletproof, chain, curve, graviton, transaction::TX_REGISTRATION,
@@ -117,11 +118,12 @@ fn select(store: &ChainStore, pool: &Mempool) -> Result<Vec<Hash>, String> {
         let Some((block, _)) = store.blocks.get(tx.height as usize) else {
             continue;
         };
-        if block.get_hash() != tx.blid || tx.payloads.iter().any(|p| p.scid != [0; 32]) {
+        if block.get_hash() != tx.blid {
             continue;
         }
         let mut tx = tx.clone();
-        store.bind_reference_rings(std::slice::from_mut(&mut tx))?;
+        asset_rings::check_mixed_ring_policy(store, &tx)?;
+        asset_rings::expand(store, &mut tx)?;
         let mut senders = Vec::new();
         let mut nonces = HashSet::new();
         let mut stale = false;
@@ -136,21 +138,32 @@ fn select(store: &ChainStore, pool: &Mempool) -> Result<Vec<Hash>, String> {
                 stale = true;
             }
             let parity = bulletproof::parity(proof);
-            let reference = store
-                .balance_at_roothash(&p.statement.roothash)
-                .ok_or("missing reference balance snapshot")?;
+            let reference = asset_rings::tree_at(store, tx.height as usize, &p.scid)?;
+            let current = if p.scid == asset_rings::NATIVE {
+                Some(&store.balance)
+            } else {
+                store.sc_data_trees.get(&p.scid)
+            };
             for (i, key) in p.statement.publickeylist.iter().enumerate() {
                 if (i % 2 == 0) == parity {
                     let key = curve::encode_compressed(key);
-                    let nonce = |tree: &graviton::Tree| -> Result<u64, String> {
-                        NonceBalance::parse_nonce(&tree.get(&key).ok_or("missing native sender")?)
+                    let nonce = |tree: Option<&graviton::Tree>| {
+                        tree.and_then(|t| t.get(&key))
+                            .map(|v| NonceBalance::parse_nonce(&v))
+                            .transpose()
                     };
-                    if nonce(&store.balance)? > nonce(reference)?
-                        || heights.get(&key).is_some_and(|h| *h != tx.height)
+                    let old = nonce(reference)?;
+                    let tip = nonce(current)?;
+                    if p.scid == asset_rings::NATIVE && (old.is_none() || tip.is_none()) {
+                        return Err("missing native sender".into());
+                    }
+                    let account = (p.scid, key);
+                    if matches!((old, tip), (Some(a), Some(b)) if b > a)
+                        || heights.get(&account).is_some_and(|h| *h != tx.height)
                     {
                         stale = true;
                     }
-                    senders.push(key);
+                    senders.push(account);
                 }
             }
         }
@@ -158,8 +171,14 @@ fn select(store: &ChainStore, pool: &Mempool) -> Result<Vec<Hash>, String> {
             continue;
         }
         let raw = &pool.raw[&id];
-        if super::verify_raw_tx(store, raw)? != id {
-            return Err("mempool body ID mismatch".into());
+        let width = tx
+            .payloads
+            .first()
+            .ok_or("missing native payload")?
+            .statement
+            .bpp();
+        if tx.serialize(width) != *raw || asset_rings::verify_proofs(&tx)? != id {
+            return Err("mempool body does not match its signed transaction".into());
         }
         heights.extend(senders.into_iter().map(|key| (key, tx.height)));
         used_nonces.extend(nonces);

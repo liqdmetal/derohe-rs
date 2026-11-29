@@ -201,6 +201,25 @@ pub fn tokenize(src: &str) -> Vec<(u32, String)> {
             ' ' | '\t' | '\r' => {
                 i += 1;
             }
+            '/' if bytes.get(i + 1) == Some(&'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '/' if bytes.get(i + 1) == Some(&'*') => {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == '*' && bytes.get(i + 1) == Some(&'/') {
+                        i += 2;
+                        break;
+                    }
+                    if bytes[i] == '\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+            }
             '"' | '\'' | '`' => {
                 // string literal (raw strings: `...`)
                 let q = c;
@@ -2384,6 +2403,17 @@ impl TXStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comments_follow_go_scanner_without_changing_strings_or_line_numbers() {
+        let source = "/* before\nfunction */\nFunction Example() String // comment\n10 RETURN \"/*literal*/ // literal\" /* trailing */\nEnd Function";
+        assert!(parse_smart_contract(source).is_ok());
+        assert!(tokenize(source).contains(&(4, "\"/*literal*/ // literal\"".to_string())));
+        assert_eq!(
+            tokenize("12/3"),
+            vec![(1, "12".into()), (1, "/".into()), (1, "3".into())]
+        );
+    }
 
     #[test]
     fn binary_chain_ids_hashlocks_and_payouts() {

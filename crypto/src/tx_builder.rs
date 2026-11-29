@@ -16,6 +16,8 @@ use crate::transaction::{Transaction, TX_BURN, TX_NORMAL, TX_SC};
 use crate::wallet::{calc_r, calc_u, encrypt_decrypt_user_data, generate_shared_secret};
 use blake2::Digest;
 
+pub const PROOF_RANDOM_BYTES: usize = 16_384;
+
 /// A single transfer request (mirrors Go rpc.Transfer).
 #[derive(Debug, Clone)]
 pub struct Transfer {
@@ -56,6 +58,48 @@ pub fn build_transaction(
     sender_secret: &Fr,
     rand_bytes: &[u8],
 ) -> Result<Transaction, String> {
+    let positions = vec![[self_index, receiver_index]; transfers.len()];
+    build_with_positions(
+        transfers,
+        rings,
+        &positions,
+        block_hash,
+        height,
+        scdata,
+        roothash,
+        max_bits,
+        fees,
+        sender_secret,
+        rand_bytes,
+    )
+}
+
+/// Build a transaction with the sender and recipient independently placed in each ring.
+#[allow(clippy::too_many_arguments)]
+pub fn build_with_positions(
+    transfers: &[Transfer],
+    rings: &[Vec<RingMember>],
+    positions: &[[usize; 2]],
+    block_hash: &[u8; 32],
+    height: u64,
+    scdata: &Arguments,
+    roothash: &[u8; 32],
+    max_bits: usize,
+    fees: u64,
+    sender_secret: &Fr,
+    rand_bytes: &[u8],
+) -> Result<Transaction, String> {
+    if transfers.is_empty() || transfers.len() != rings.len() || transfers.len() != positions.len()
+    {
+        return Err("expected one ring per transfer".into());
+    }
+    if max_bits == 0 || max_bits > 256 {
+        return Err("invalid pointer width".into());
+    }
+    if transfers.len() > 1 && rand_bytes.len() / PROOF_RANDOM_BYTES < transfers.len() {
+        return Err("each payload requires independent proof randomness".into());
+    }
+    let mut fee_paid = false;
     let sender = base_g().mul_bigint(sender_secret.into_bigint());
     let _sender_compressed = encode_compressed(&sender);
 
@@ -89,6 +133,14 @@ pub fn build_transaction(
 
     for (t, transfer) in transfers.iter().enumerate() {
         let ring = &rings[t];
+        let [self_index, receiver_index] = positions[t];
+        if ring.len() < 2
+            || !ring.len().is_power_of_two()
+            || self_index >= ring.len()
+            || receiver_index >= ring.len()
+        {
+            return Err("invalid ring size or witness index".into());
+        }
         let mut publickeylist: Vec<G1Projective> = Vec::with_capacity(ring.len());
         let mut ebalances_list: Vec<ElGamal> = Vec::with_capacity(ring.len());
 
@@ -134,7 +186,8 @@ pub fn build_transaction(
         // Go: fees = (len(transfers)+2) * (FEE_PER_KB * (ringsize/16 + wallet.multiplier))
         //      + scdata_marshal_len * 15 / 10
         let mut fees_for_asset = 0u64;
-        if transfer.scid == [0u8; 32] {
+        if transfer.scid == [0u8; 32] && !fee_paid {
+            fee_paid = true;
             if fees == 0 {
                 let ring = publickeylist.len();
                 let mult = 2.0f64; // wallet FeesMultiplier (from recovery words)
@@ -155,25 +208,23 @@ pub fn build_transaction(
         // commitments C[i]
         let value = transfer.amount;
         let burn_value = transfer.burn;
+        let debit = value
+            .checked_add(burn_value)
+            .and_then(|v| v.checked_add(fees_for_asset))
+            .ok_or("amount overflow")?;
+        let remaining = ring[0]
+            .balance_decoded
+            .checked_sub(debit)
+            .ok_or("insufficient balance")?;
         let mut c: Vec<G1Projective> = Vec::with_capacity(publickeylist.len());
         for i in 0..publickeylist.len() {
-            let delta: i64 = if i == witness_index[0] {
-                if transfer.scid == [0u8; 32] {
-                    -(value as i64) - (fees_for_asset as i64) - (burn_value as i64)
-                } else {
-                    -(value as i64) - (burn_value as i64)
-                }
+            let g_delta = if i == witness_index[0] {
+                -base_g().mul_bigint(ark_ff::BigInt::<4>::from(debit))
             } else if i == witness_index[1] {
-                value as i64
+                base_g().mul_bigint(ark_ff::BigInt::<4>::from(value))
             } else {
-                0
+                G1Projective::default()
             };
-            // x = G × delta + pubkey[i] × r (delta may be negative → negate G×|delta|)
-            let abs_delta = delta.unsigned_abs() as u64;
-            let mut g_delta = base_g().mul_bigint(ark_ff::BigInt::<4>::from(abs_delta));
-            if delta < 0 {
-                g_delta = -g_delta;
-            }
             let pk_r = publickeylist[i].mul_bigint(r.into_bigint());
             c.push(g_delta + pk_r);
         }
@@ -212,17 +263,6 @@ pub fn build_transaction(
         // Go's Witness.Balance = "whatever is the amount left after transfer"
         // The sender balance is supplied by the caller (RingMember.balance_decoded)
         // to avoid an infeasible discrete log in the standalone wallet.
-        let sender_balance = ring[0].balance_decoded;
-        let fees_this = if transfer.scid == [0u8; 32] {
-            fees_for_asset
-        } else {
-            0
-        };
-        let remaining = sender_balance
-            .checked_sub(value)
-            .and_then(|v| v.checked_sub(fees_this))
-            .and_then(|v| v.checked_sub(burn_value))
-            .ok_or("insufficient balance")?;
         let witness = Witness {
             secret_key: *sender_secret,
             r,
@@ -279,6 +319,11 @@ pub fn build_transaction(
         let u = calc_u(roothash, &scid, scid_index, sender_secret);
         let bpp = tx.payloads[t].statement.bpp();
         let txid = tx.get_hash(bpp);
+        let randomness = if transfers.len() == 1 {
+            rand_bytes
+        } else {
+            &rand_bytes[t * PROOF_RANDOM_BYTES..(t + 1) * PROOF_RANDOM_BYTES]
+        };
         let proof = generate_proof(
             &scid,
             scid_index,
@@ -287,7 +332,7 @@ pub fn build_transaction(
             &u,
             &txid,
             tx.payloads[t].burn_value,
-            rand_bytes,
+            randomness,
         );
         tx.payloads[t].proof = Some(proof);
         *scid_map.entry(scid).or_insert(0) += 1;

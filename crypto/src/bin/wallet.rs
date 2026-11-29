@@ -12,30 +12,44 @@ use dero_crypto::curve::encode_compressed;
 
 use dero_crypto::hash_to_point::base_g;
 use dero_crypto::mnemonics::words_to_key;
-use dero_crypto::rpc_addr::address_to_compressed;
+#[path = "wallet/asset.rs"]
+mod asset;
 use dero_crypto::rpc_args::{
     ArgValue, Argument, Arguments, DATA_HASH, DATA_STRING, DATA_UINT64, SC_ACTION, SC_CODE,
 };
-use dero_crypto::tx_builder::{build_transaction, RingMember, Transfer};
+use dero_crypto::tx_builder::{build_with_positions, RingMember, Transfer};
 
 #[derive(Debug, Default)]
 struct ScOptions {
     deposit: Option<u64>,
+    assets: Vec<([u8; 32], u64)>,
     ring: Option<usize>,
     args: Vec<(String, ArgValue)>,
 }
 
-fn sc_options(tokens: &[String], call: bool) -> Result<ScOptions, String> {
+fn atomic(value: &str) -> Result<u64, String> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("expected unsigned atomic units".into());
+    }
+    value.parse().map_err(|_| "amount exceeds u64".into())
+}
+
+fn sc_options(tokens: &[String]) -> Result<ScOptions, String> {
     let mut opts = ScOptions::default();
     let mut pairs = tokens.chunks_exact(2);
     for pair in &mut pairs {
         let value = &pair[1];
         match pair[0].as_str() {
             "--sc-deposit" if opts.deposit.is_none() => {
-                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err("deposit requires unsigned atomic units".into());
+                opts.deposit = Some(atomic(value)?);
+            }
+            "--asset-deposit" => {
+                let (id, n) = value.split_once('=').ok_or("expected SCID=atomic")?;
+                let id = asset::hash(id)?;
+                if id == asset::NATIVE || opts.assets.iter().any(|(key, _)| *key == id) {
+                    return Err("asset deposit requires a distinct non-native SCID".into());
                 }
-                opts.deposit = Some(value.parse().map_err(|_| "deposit exceeds u64")?);
+                opts.assets.push((id, atomic(n)?));
             }
             "--ringsize" if opts.ring.is_none() => {
                 opts.ring = Some(match value.as_str() {
@@ -44,7 +58,7 @@ fn sc_options(tokens: &[String], call: bool) -> Result<ScOptions, String> {
                     _ => return Err("SC ring size must be 2 or 4".into()),
                 });
             }
-            "--arg" if call => {
+            "--arg" | "--arg-string" | "--arg-uint" => {
                 let (key, raw) = value
                     .split_once('=')
                     .filter(|(k, _)| !k.is_empty())
@@ -53,7 +67,14 @@ fn sc_options(tokens: &[String], call: bool) -> Result<ScOptions, String> {
                 let text = ["token", "scid", "hash", "id", "maker", "taker", "addr"]
                     .iter()
                     .any(|s| lower.contains(s));
-                let val = if text {
+                if [SC_ACTION, SC_CODE, "SC_ID", "entrypoint"].contains(&key)
+                    || opts.args.iter().any(|(name, _)| name == key)
+                {
+                    return Err(format!("reserved or repeated argument: {key}"));
+                }
+                let val = if pair[0] == "--arg-uint" {
+                    ArgValue::U64(atomic(raw)?)
+                } else if pair[0] == "--arg-string" || text {
                     ArgValue::Str(raw.into())
                 } else {
                     raw.parse::<u64>()
@@ -71,61 +92,89 @@ fn sc_options(tokens: &[String], call: bool) -> Result<ScOptions, String> {
     Ok(opts)
 }
 
-fn balance_height(options: &[String]) -> Result<i64, &'static str> {
-    match options {
-        [] => Ok(-1),
-        [flag, value] if flag == "--topoheight" => value
-            .parse::<i64>()
-            .ok()
-            .filter(|height| *height >= 0)
-            .ok_or("expected a nonnegative topoheight"),
-        _ => Err("expected --balance [--topoheight N] <daemon>"),
+fn balance_options(options: &[String]) -> Result<(i64, [u8; 32]), String> {
+    let mut topo = None;
+    let mut asset = None;
+    let mut pairs = options.chunks_exact(2);
+    for pair in &mut pairs {
+        match pair[0].as_str() {
+            "--topoheight" if topo.is_none() => {
+                topo = Some(
+                    pair[1]
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|h| *h >= 0)
+                        .ok_or("expected a nonnegative topoheight")?,
+                );
+            }
+            "--scid" if asset.is_none() => asset = Some(asset::hash(&pair[1])?),
+            _ => return Err(format!("unknown or repeated balance option {}", pair[0])),
+        }
     }
+    if !pairs.remainder().is_empty() {
+        return Err("balance option requires a value".into());
+    }
+    Ok((topo.unwrap_or(-1), asset.unwrap_or(asset::NATIVE)))
 }
 
-fn read_balance(
-    daemon: &str,
-    requested: i64,
-    sender: &[u8; 33],
-    secret: &Fr,
-) -> Result<serde_json::Value, String> {
-    use serde_json::json;
-    let info = json_rpc(daemon, "DERO.GetInfo", json!({}));
-    let testnet = info["result"]["testnet"]
-        .as_bool()
-        .ok_or("daemon did not identify the network")?;
-    let address = dero_crypto::rpc_addr::compressed_to_address_for_network(sender, !testnet)?;
-    let reply = json_rpc(
-        daemon,
-        "DERO.GetEncryptedBalance",
-        json!({
-            "address": address, "scid": "0".repeat(64), "topoheight": requested,
-        }),
-    );
-    let row = reply
-        .get("result")
-        .ok_or_else(|| format!("balance query failed: {}", reply["error"]))?;
-    let topo = row["topoheight"]
-        .as_i64()
-        .filter(|h| *h >= 0)
-        .ok_or("missing balance topoheight")?;
-    if requested >= 0 && requested != topo {
-        return Err("daemon returned a different topoheight".into());
+fn deposits(opts: &ScOptions) -> Vec<([u8; 32], u64)> {
+    let mut legs = opts.assets.clone();
+    if opts.deposit.is_some() || legs.is_empty() {
+        legs.insert(0, (asset::NATIVE, opts.deposit.unwrap_or(0)));
+    } else {
+        legs.push((asset::NATIVE, 0));
     }
-    let height = row["height"].as_u64().ok_or("missing block height")?;
-    let blockhash = row["blockhash"]
-        .as_str()
-        .ok_or("missing balance block hash")?;
-    let mut hash = [0u8; 32];
-    hex::decode_to_slice(blockhash, &mut hash).map_err(|_| "invalid balance block hash")?;
-    let raw = hex::decode(row["data"].as_str().ok_or("missing encrypted balance")?)
-        .map_err(|e| e.to_string())?;
-    let ciphertext = dero_crypto::balance_serdes::NonceBalance::deserialize(&raw)?.balance;
-    let amount = dero_crypto::wallet::decode_balance(&ciphertext, secret, 44)?;
-    Ok(
-        json!({"address":address, "balance_atomic":amount, "height":height,
-              "topoheight":topo, "blockhash":hex::encode(hash)}),
-    )
+    legs
+}
+
+// Ring sizes are powers of two. Sampling the two opposite-parity slots this
+// way gives each permitted ordered pair the same probability.
+fn witness_positions(size: usize, random: [u8; 2]) -> [usize; 2] {
+    let sender = usize::from(random[0]) & (size - 1);
+    let receiver = (usize::from(random[1]) & (size - 2)) | ((sender & 1) ^ 1);
+    [sender, receiver]
+}
+
+fn distinct_positions(rings: &[Vec<RingMember>]) -> Result<Vec<[usize; 2]>, String> {
+    let mut used = std::collections::HashSet::new();
+    let mut positions = Vec::with_capacity(rings.len());
+    for ring in rings {
+        let size = ring.len();
+        let mut seed = [0; 2];
+        getrandom::getrandom(&mut seed).map_err(|e| e.to_string())?;
+        let [s, r] = witness_positions(size, seed);
+        let start = s * (size / 2) + r / 2;
+        let choices = size * (size / 2);
+        // The protocol derives r from the ordered keys, state root, and sender.
+        // A second payload at this root must therefore use a different key order.
+        let chosen = (0..choices)
+            .find_map(|offset| {
+                let index = (start + offset) % choices;
+                let sender = index / (size / 2);
+                let recipient = 2 * (index % (size / 2)) + ((sender & 1) ^ 1);
+                let mut decoys = ring[2..].iter();
+                let order: Vec<_> = (0..size)
+                    .map(|slot| {
+                        if slot == sender {
+                            ring[0].public_key
+                        } else if slot == recipient {
+                            ring[1].public_key
+                        } else {
+                            decoys.next().unwrap().public_key
+                        }
+                    })
+                    .collect();
+                used.insert(order).then_some([sender, recipient])
+            })
+            .ok_or("too few distinct asset rings; choose a larger ring size")?;
+        positions.push(chosen);
+    }
+    Ok(positions)
+}
+
+fn fail<T>(error: String) -> T {
+    eprintln!("{error}");
+    std::process::exit(1)
 }
 
 fn main() {
@@ -133,9 +182,9 @@ fn main() {
     let reading = args.get(2).is_some_and(|arg| arg == "--balance");
     if args.len() < 4 || (!reading && args.len() < 5) {
         eprintln!("usage: wallet.exe <words> <dest> <amount> <daemon>");
-        eprintln!("       wallet.exe <words|-> --balance [--topoheight N] <daemon>");
-        eprintln!("       wallet.exe <words|-> --sc-install <code> [--ringsize 2|4] [--sc-deposit atomic] <daemon>");
-        eprintln!("       wallet.exe <words|-> --sc-call <scid> <entrypoint> [--arg k=v] [--ringsize 2|4] [--sc-deposit atomic] <daemon>");
+        eprintln!("       wallet.exe <words|-> --balance [--topoheight N] [--scid hex] <daemon>");
+        eprintln!("       wallet.exe <words|-> --sc-install <code> [--ringsize 2|4] [--sc-deposit atomic] [--asset-deposit scid=atomic] [--arg-string k=v] [--arg-uint k=n] <daemon>");
+        eprintln!("       wallet.exe <words|-> --sc-call <scid> <entrypoint> [--arg k=v] [--ringsize 2|4] [--sc-deposit atomic] [--asset-deposit scid=atomic] [--arg-string k=v] [--arg-uint k=n] <daemon>");
         std::process::exit(1);
     }
     // "-" keeps recovery words out of process arguments.
@@ -163,9 +212,9 @@ fn main() {
     let secret = Fr::from_le_bytes_mod_order(&le);
     let sender_comp = encode_compressed(&base_g().mul_bigint(secret.into_bigint()));
     if reading {
-        let balance = balance_height(&args[3..args.len() - 1])
-            .map_err(str::to_owned)
-            .and_then(|height| read_balance(&daemon, height, &sender_comp, &secret));
+        let balance = balance_options(&args[3..args.len() - 1]).and_then(|(height, scid)| {
+            asset::read_balance(&daemon, height, &scid, &sender_comp, &secret)
+        });
         match balance {
             Ok(value) => println!("{value}"),
             Err(e) => {
@@ -205,166 +254,44 @@ fn main() {
     };
     let options = if sc_call || sc_install {
         let start = if sc_call { 5 } else { 4 };
-        sc_options(&args[start..args.len() - 1], sc_call).unwrap_or_else(|e| {
+        sc_options(&args[start..args.len() - 1]).unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(1);
         })
     } else {
         ScOptions::default()
     };
-    let sc_args = options.args;
     let ring_size = options
         .ring
         .unwrap_or(if sc_install || sc_call { 4 } else { 8 });
-    println!("sender:   {}", hex::encode(&sender_comp[..16]));
-
-    // 2. fetch a ring from the daemon (GetRandomAddress)
-    let ring_addrs: Vec<String> = json_rpc(
-        &daemon,
-        "DERO.GetRandomAddress",
-        serde_json::json!({"scid":"0".repeat(64)}),
-    )
-    .get("result")
-    .and_then(|r| r.get("address"))
-    .and_then(|a| a.as_array())
-    .map(|a| {
-        a.iter()
-            .filter_map(|x| x.as_str().map(String::from))
-            .collect()
-    })
-    .unwrap_or_default();
-    let first_addr = ring_addrs
-        .first()
-        .expect("daemon returned no registered addresses");
-    let self_addr = dero_crypto::rpc_addr::compressed_to_address_for_network(
-        &sender_comp,
-        !first_addr.starts_with("deto1"),
-    )
-    .expect("sender address");
-    let dest_for_ring = if sc_install || sc_call {
-        ring_addrs
-            .iter()
-            .find(|a| address_to_compressed(a).is_ok_and(|key| key != sender_comp))
-            .expect("need a second registered ring member")
-            .clone()
+    let transfers: Vec<Transfer> = deposits(&options)
+        .into_iter()
+        .map(|(scid, deposit)| Transfer {
+            destination: dest.clone(),
+            amount,
+            burn: if burn { amount } else { deposit },
+            scid,
+            payload_rpc: Vec::new(),
+        })
+        .collect();
+    let destination = if sc_install || sc_call {
+        None
     } else {
-        dest.clone()
+        Some(dest.as_str())
     };
-    let mut ring_members = vec![self_addr.clone(), dest_for_ring.clone()];
-    for a in ring_addrs {
-        if ring_members.len() == ring_size {
-            break;
-        }
-        let Ok(key) = address_to_compressed(&a) else {
-            continue;
-        };
-        if ring_members
-            .iter()
-            .all(|m| address_to_compressed(m).is_ok_and(|k| k != key))
-        {
-            ring_members.push(a);
-        }
-    }
-    if ring_members.len() != ring_size {
-        eprintln!("need {ring_size} distinct registered members");
-        std::process::exit(1);
-    }
-    let dest = dest_for_ring; // the 0-value destination for SC installs
-
-    // 3. fetch encrypted balances + roothash from the daemon
-    //    (at the resolved topoheight, matching the roothash snapshot)
-    let eb0 = json_rpc(
+    let (anchor, max_bits, rings) = asset::rings(
         &daemon,
-        "DERO.GetEncryptedBalance",
-        serde_json::json!({"address": ring_members[0], "scid": "0".repeat(64), "topoheight": -1}),
-    );
-    let snapshot = eb0
-        .get("result")
-        .expect("sender is not registered at this daemon");
-    let topoheight = snapshot["topoheight"]
-        .as_i64()
-        .expect("missing account topoheight");
-    let blockhash = snapshot["blockhash"]
-        .as_str()
-        .expect("missing snapshot block hash");
-    let blid: [u8; 32] = hex::decode(blockhash)
-        .expect("block hash")
-        .try_into()
-        .expect("block hash length");
-    let height = snapshot["height"]
-        .as_u64()
-        .expect("missing snapshot height");
-    let root = snapshot["treehash"].as_str().expect("missing balance root");
-    let roothash: [u8; 32] = hex::decode(root)
-        .expect("balance root")
-        .try_into()
-        .expect("balance root length");
-    let mut max_bits = 0;
-    let mut ring = Vec::new();
-    for addr in &ring_members {
-        let eb = json_rpc(
-            &daemon,
-            "DERO.GetEncryptedBalance",
-            serde_json::json!({
-                "address":addr, "scid":"0".repeat(64), "topoheight":topoheight
-            }),
-        );
-        let res = eb.get("result").expect("registered member balance");
-        if res["blockhash"] != blockhash
-            || res["treehash"] != root
-            || res["topoheight"] != topoheight
-        {
-            eprintln!("ring balances came from different snapshots");
-            std::process::exit(1);
-        }
-        let bits = res["bits"]
-            .as_u64()
-            .filter(|b| *b > 0 && *b <= 230)
-            .expect("valid balance lookup width");
-        max_bits = max_bits.max(bits as usize);
-        let raw = hex::decode(res["data"].as_str().expect("missing encrypted balance"))
-            .expect("balance hex");
-        let balance = dero_crypto::balance_serdes::NonceBalance::deserialize(&raw)
-            .expect("native encrypted balance")
-            .balance;
-        ring.push(RingMember {
-            public_key: address_to_compressed(addr)
-                .expect("address")
-                .try_into()
-                .unwrap(),
-            balance,
-            balance_decoded: 0,
-        });
-    }
-
-    // the sender's DECRYPTED balance — decode it locally from the encrypted
-    // balance with our secret (BSGS; no daemon wallet needed)
-    let self_balance = match dero_crypto::wallet::decode_balance(&ring[0].balance, &secret, 44) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("decode self balance: {e}");
-            std::process::exit(1);
-        }
-    };
-    ring[0].balance_decoded = self_balance;
-    println!("self decrypted balance: {}", self_balance);
-    // Native TransferPayload0 adds six spare depth bits, then three on the first build.
-    let max_bits = max_bits + 9;
-    let transfers = vec![Transfer {
-        destination: dest.clone(),
-        amount,
-        burn: if burn {
-            amount
-        } else {
-            options.deposit.unwrap_or(0)
-        },
-        scid: [0u8; 32],
-        payload_rpc: Vec::new(),
-    }];
+        &transfers,
+        &sender_comp,
+        destination,
+        &secret,
+        ring_size,
+    )
+    .unwrap_or_else(fail);
     // SC install: SC_ACTION = 1 (SC_INSTALL), SC_CODE = the source.
     // SC call:   SC_ACTION = 0 (SC_CALL), SC_ID (hash) + entrypoint (string)
     //            + optional --arg k=v (Uint64) arguments
-    let scdata = if sc_install {
+    let mut scdata = if sc_install {
         Arguments(vec![
             Argument {
                 name: SC_ACTION.to_string(),
@@ -386,7 +313,7 @@ fn main() {
             std::process::exit(1);
         }
         scid32.copy_from_slice(&scid_bytes);
-        let mut args = vec![
+        Arguments(vec![
             Argument {
                 name: SC_ACTION.to_string(),
                 data_type: DATA_UINT64,
@@ -402,59 +329,50 @@ fn main() {
                 data_type: DATA_STRING,
                 value: ArgValue::Str(sc_entrypoint.clone()),
             },
-        ];
-        // user-supplied SC arguments (the contract's parameters)
-        for (k, v) in &sc_args {
-            let (dt, val) = match v {
-                ArgValue::U64(u) => (DATA_UINT64, ArgValue::U64(*u)),
-                ArgValue::Str(s) => (DATA_STRING, ArgValue::Str(s.clone())),
-                other => (DATA_STRING, other.clone()),
-            };
-            args.push(Argument {
-                name: k.clone(),
-                data_type: dt,
-                value: val,
-            });
-        }
-        Arguments(args)
+        ])
     } else {
         Arguments::default()
     };
+    for (name, value) in options.args {
+        let data_type = match value {
+            ArgValue::U64(_) => DATA_UINT64,
+            _ => DATA_STRING,
+        };
+        scdata.0.push(Argument {
+            name,
+            data_type,
+            value,
+        });
+    }
     if burn {
         println!("BURN tx: {amount} atomic to {dest}");
     }
-    if options.deposit.is_some_and(|n| n > self_balance) {
-        eprintln!("SC deposit exceeds available balance");
-        std::process::exit(1);
-    }
     // Go restricts install IDs at both ends. Rebuild with another valid ring
     // ordering and pointer width before submission, as its wallet does.
-    let rings = [ring];
     let mut attempt = 0;
     let tx = loop {
-        let mut random = [0u8; 16_384];
+        let mut random = vec![0u8; dero_crypto::tx_builder::PROOF_RANDOM_BYTES * transfers.len()];
         getrandom::getrandom(&mut random).expect("OS proof randomness");
-        let sender_slot = if sc_install { attempt % 2 } else { 0 };
+        let positions = distinct_positions(&rings).unwrap_or_else(fail);
         let bits = max_bits + (attempt / 2) * 8;
         if bits >= 240 || attempt >= 40 {
             eprintln!("could not build a permitted install identifier");
             std::process::exit(1);
         }
-        let tx = build_transaction(
+        let tx = build_with_positions(
             &transfers,
             &rings,
-            sender_slot,
-            1 - sender_slot,
-            &blid,
-            height,
+            &positions,
+            &anchor.block,
+            anchor.height,
             &scdata,
-            &roothash,
+            &anchor.root,
             bits,
             0,
             &secret,
             &random,
         )
-        .expect("build_transaction");
+        .unwrap_or_else(fail);
         let id = tx.get_hash(tx.payloads[0].statement.bpp());
         if !sc_install || (id[0] >= 0x80 && id[31] >= 0x80) {
             break tx;
@@ -515,22 +433,73 @@ mod tests {
 
     #[test]
     fn historical_balance_requires_one_exact_nonnegative_topoheight() {
-        assert_eq!(balance_height(&[]), Ok(-1));
+        assert_eq!(balance_options(&[]), Ok((-1, asset::NATIVE)));
         let args = |n: &str| vec!["--topoheight".to_string(), n.to_string()];
-        assert_eq!(balance_height(&args("0")), Ok(0));
+        assert_eq!(balance_options(&args("0")), Ok((0, asset::NATIVE)));
         assert_eq!(
-            balance_height(&args("9007199254740993")),
-            Ok(9007199254740993)
+            balance_options(&args("9007199254740993")),
+            Ok((9007199254740993, asset::NATIVE))
         );
-        assert!(balance_height(&args("-1")).is_err());
-        assert!(balance_height(&args("1.2")).is_err());
-        assert!(balance_height(&["--topoheight".into()]).is_err());
+        assert!(balance_options(&args("-1")).is_err());
+        assert!(balance_options(&args("1.2")).is_err());
+        assert!(balance_options(&["--topoheight".into()]).is_err());
     }
     fn parse(items: &[&str]) -> Result<ScOptions, String> {
-        sc_options(
-            &items.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-            true,
-        )
+        sc_options(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn every_opposite_parity_witness_pair_is_reachable() {
+        for size in [2, 4, 8] {
+            let pairs = (0..size as u8)
+                .flat_map(|a| (0..size as u8).map(move |b| witness_positions(size, [a, b])))
+                .collect::<std::collections::HashSet<_>>();
+            assert_eq!(pairs.len(), size * size / 2);
+            assert!(pairs.iter().all(|[a, b]| a % 2 != b % 2));
+        }
+    }
+
+    #[test]
+    fn two_assets_sharing_a_two_member_ring_use_distinct_orders() {
+        let ring = || {
+            [1, 2]
+                .map(|i| RingMember {
+                    public_key: [i; 33],
+                    balance: dero_crypto::elgamal::ElGamal::new(base_g(), base_g()),
+                    balance_decoded: 0,
+                })
+                .into_iter()
+                .collect()
+        };
+        let chosen = distinct_positions(&[ring(), ring()]).unwrap();
+        assert_ne!(chosen[0], chosen[1]);
+        assert!(distinct_positions(&[ring(), ring(), ring()]).is_err());
+    }
+
+    #[test]
+    fn asset_fee_leg_and_typed_constructor_arguments() {
+        let asset = [0x11; 32];
+        let deposit = format!("{}=10000", hex::encode(asset));
+        let zero_string = format!("tb={}", "0".repeat(64));
+        let opts = parse(&[
+            "--asset-deposit",
+            &deposit,
+            "--arg-string",
+            &zero_string,
+            "--arg-uint",
+            "mo=9984",
+        ])
+        .unwrap();
+        assert_eq!(deposits(&opts), [(asset, 10000), (asset::NATIVE, 0)]);
+        assert_eq!(opts.args[0].1, ArgValue::Str("0".repeat(64)));
+        assert_eq!(opts.args[1].1, ArgValue::U64(9984));
+        assert_eq!(
+            deposits(&parse(&["--asset-deposit", &deposit, "--sc-deposit", "20000"]).unwrap()),
+            [(asset::NATIVE, 20000), (asset, 10000)]
+        );
+        assert!(parse(&["--asset-deposit", &deposit, "--asset-deposit", &deposit]).is_err());
+        assert!(parse(&["--asset-deposit", &format!("{}=1", "0".repeat(64))]).is_err());
+        assert!(parse(&["--arg-uint", "mo=-1"]).is_err());
     }
 
     #[test]

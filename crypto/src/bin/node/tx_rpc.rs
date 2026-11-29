@@ -16,6 +16,28 @@ const INCONSISTENT: RpcError = (
 );
 
 fn known_ring(st: &ChainStore, tx: &Transaction, simulator: bool) -> Option<Vec<Vec<String>>> {
+    if tx
+        .payloads
+        .iter()
+        .any(|p| p.scid != super::asset_rings::NATIVE)
+    {
+        let mut tx = tx.clone();
+        super::asset_rings::expand(st, &mut tx).ok()?;
+        return tx
+            .payloads
+            .iter()
+            .map(|p| {
+                p.statement
+                    .publickeylist
+                    .iter()
+                    .map(|pk| {
+                        let key = dero_crypto::curve::encode_compressed(pk);
+                        compressed_to_address_for_network(&key, !simulator).ok()
+                    })
+                    .collect()
+            })
+            .collect();
+    }
     tx.payloads
         .iter()
         .map(|payload| {

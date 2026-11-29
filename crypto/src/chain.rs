@@ -328,7 +328,7 @@ fn process_payload(
     let st = &payload.statement;
     let pointers = ring_pointers(st)?;
     let width = pointers.len() / st.c.len();
-    let binding = !st.publickeylist.is_empty() && balance_tree.is_none();
+    let binding = !st.publickeylist.is_empty();
     if binding && st.publickeylist.len() != st.c.len() {
         return Err("incomplete native ring binding".into());
     }
@@ -350,9 +350,13 @@ fn process_payload(
             None => {
                 let fallback = balance_tree
                     .ok_or_else(|| format!("native ring member {i} missing from balance tree"))?;
-                let (key, _) = pointer_account(fallback, pointer).ok_or_else(|| {
-                    format!("asset ring member {i} missing from both balance trees")
-                })?;
+                let key = if binding {
+                    let key = crate::curve::encode_compressed(&st.publickeylist[i]);
+                    fallback.get(&key).map(|_| key.to_vec())
+                } else {
+                    pointer_account(fallback, pointer).map(|(k, _)| k)
+                }
+                .ok_or_else(|| format!("asset ring member {i} missing from both balance trees"))?;
                 let pk = decode_compressed(&key).map_err(|e| format!("invalid ring key: {e}"))?;
                 let nb = crate::balance_serdes::NonceBalance {
                     nonce_height: 0,
@@ -603,6 +607,7 @@ pub fn process_transaction_sc(
     let bpp = tx.payloads.first().map(|p| p.statement.bpp()).unwrap_or(3);
     let txid = tx.get_hash(bpp);
     let scid;
+    let scdata_bytes = tx.scdata.marshal_binary()?;
     let incoming_value: std::collections::HashMap<[u8; 32], u64> =
         tx.payloads.iter().map(|p| (p.scid, p.burn_value)).collect();
     let signer = match signer_payload(tx) {
@@ -714,7 +719,7 @@ pub fn process_transaction_sc(
                 balance,
                 &signer,
                 &incoming_value,
-                &[],
+                &scdata_bytes,
                 fees,
             )?;
         }
@@ -733,9 +738,6 @@ pub fn process_transaction_sc(
             w_sc_data_tree = wrapped_tree(cache, ss, &scid);
             let (balance, sc_parsed) = read_sc(&mut w_sc_data_tree, &scid);
             let sc_parsed = sc_parsed.ok_or("SC not found")?;
-            // pass the tx's SCDATA (marshalled) so the entrypoint receives
-            // its parameters (e.g. SetVal(x Uint64) gets x from here)
-            let scdata_bytes = tx.scdata.marshal_binary().unwrap_or_default();
             execute_sc_function(
                 &mut w_sc_tree,
                 &mut w_sc_data_tree,
@@ -784,7 +786,33 @@ pub fn process_transaction_sc(
         }
         sc_meta.put(&meta_key, &v);
     }
+    let sent_assets: std::collections::HashSet<_> = w_sc_data_tree
+        .transfers
+        .iter()
+        .map(|transfer| transfer.asset)
+        .filter(|id| *id != [0; 32] && *id != scid)
+        .collect();
+    for asset in sent_assets {
+        commit_asset_root(cache, sc_meta, &asset)?;
+    }
     Ok(fees)
+}
+
+fn commit_asset_root(
+    trees: &std::collections::HashMap<[u8; 32], Tree>,
+    meta_tree: &mut Tree,
+    id: &[u8; 32],
+) -> Result<(), String> {
+    let data = trees.get(id).ok_or("missing changed asset tree")?;
+    let mut meta = meta_tree
+        .get(id)
+        .ok_or("changed asset tree has no contract metadata")?;
+    if meta.len() != 33 {
+        return Err("invalid contract metadata".into());
+    }
+    meta[1..].copy_from_slice(&data.hash());
+    meta_tree.put(id, &meta);
+    Ok(())
 }
 
 /// Add_Complete_Block — apply a full block (its txs + the miner tx) to the
@@ -854,13 +882,24 @@ pub fn add_complete_block(
                 sc_meta,
                 height,
                 height,
-                0,
+                bl.timestamp / 1000,
                 &blid,
                 tx,
                 k0_floor,
             )
             .map_err(|e| eprintln!("SC apply error: {e}"));
         }
+    }
+    // Token transfers can change more trees than the invoked contract. Go commits
+    // each touched SC data root to SC_META after all transactions in the block.
+    let assets: std::collections::HashSet<_> = txs
+        .iter()
+        .flat_map(|tx| &tx.payloads)
+        .map(|p| p.scid)
+        .filter(|id| *id != [0; 32])
+        .collect();
+    for id in assets {
+        commit_asset_root(&sc_data, sc_meta, &id)?;
     }
     process_miner_transaction(
         &bl.miner_tx.miner_address,

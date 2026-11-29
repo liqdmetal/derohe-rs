@@ -24,7 +24,6 @@ use ark_bn254::Fr;
 use ark_ff::PrimeField;
 use dero_crypto::balance_serdes::NonceBalance;
 use dero_crypto::block::{sha3_256, Block, MiniBlock};
-use dero_crypto::bulletproof::{verify, Statement};
 use dero_crypto::chain;
 use dero_crypto::curve::decode_compressed;
 use dero_crypto::graviton::Tree;
@@ -35,6 +34,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
+#[path = "node/asset_rings.rs"]
+mod asset_rings;
 #[path = "node/account_history.rs"]
 mod account_history;
 #[path = "node/balance_dump.rs"]
@@ -411,7 +412,7 @@ impl ChainStore {
             .map(|(_, _, b, _)| b)
     }
 
-    fn reference_balance(&self, tx: &Transaction) -> Result<&Tree, String> {
+    fn reference_slot(&self, tx: &Transaction) -> Result<usize, String> {
         let root = tx.payloads.first().ok_or("tx has no payloads")?.statement.roothash;
         if tx.payloads.iter().any(|p| p.statement.roothash != root) {
             return Err("payloads reference different state roots".into());
@@ -426,13 +427,22 @@ impl ChainStore {
         if self.roothashes.get(index) != Some(&root) {
             return Err(format!("transaction reference state root mismatch at {index}"));
         }
-        self.balance_at_roothash(&root)
+        Ok(index)
+    }
+
+    fn reference_balance(&self, tx: &Transaction) -> Result<&Tree, String> {
+        let slot = self.reference_slot(tx)?;
+        self.balance_at_roothash(&self.roothashes[slot])
             .ok_or_else(|| sc_sync::REFERENCE_STATE_UNAVAILABLE.to_owned())
     }
 
     fn bind_reference_rings(&self, transactions: &mut [Transaction]) -> Result<(), String> {
         for tx in transactions {
-            if !tx.payloads.is_empty() {
+            if tx.payloads.iter().any(|p| p.scid != [0; 32]) {
+                asset_rings::check_mixed_ring_policy(self, tx)?;
+                asset_rings::expand(self, tx)?;
+                asset_rings::verify_proofs(tx)?;
+            } else if !tx.payloads.is_empty() {
                 chain::bind_native_ring_members(tx, self.reference_balance(tx)?)?;
             }
         }
@@ -639,64 +649,16 @@ impl Mempool {
     }
 }
 
-/// Expand a deserialized statement with the chain state: fill
-/// publickeylist (compressed keys from the balance tree) and CLn/CRn
-/// (ebalance.left + C[i], ebalance.right + D). This is exactly what the
-/// reference does before verifying a tx's proof.
-fn expand_statement(tree: &Tree, st: &mut Statement) -> Result<(), String> {
-    let bpp = st.bpp() as usize;
-    let ring = if bpp == 0 { 0 } else { st.pointers.len() / bpp };
-    st.publickeylist.clear();
-    st.cln.clear();
-    st.crn.clear();
-    for i in 0..ring {
-        let key_pointer = &st.pointers[i * bpp..(i + 1) * bpp];
-        let (key_compressed, balance_serialized) = tree
-            .get_key_value_from_hash(key_pointer)
-            .ok_or_else(|| format!("ring member {i} not in balance tree"))?;
-        let mut key = [0u8; 33];
-        if key_compressed.len() != 33 {
-            return Err("bad ring key length".into());
-        }
-        key.copy_from_slice(&key_compressed);
-        let nb = NonceBalance::deserialize(&balance_serialized)
-            .map_err(|e| format!("bad ring balance: {e}"))?;
-        st.publickeylist
-            .push(decode_compressed(&key).map_err(|e| format!("bad ring key: {e}"))?);
-        st.cln.push(nb.balance.left + st.c[i]);
-        st.crn.push(nb.balance.right + st.d);
-    }
-    Ok(())
-}
-
-/// Verify a raw tx against the node's state at the tx's referenced
-/// roothash (the way the reference mempool does: expand + Proof.Verify).
-/// Returns the txid.
+/// Verify each proof against its asset's encrypted accounts at the signed block.
 fn verify_raw_tx(store: &ChainStore, raw: &[u8]) -> Result<[u8; 32], String> {
-    let tx = Transaction::deserialize(raw, 2)
+    let mut tx = Transaction::deserialize(raw, 2)
         .or_else(|_| Transaction::deserialize(raw, 3))
         .map_err(|e| format!("deserialize: {e}"))?;
-    let candidate_height = store.height.saturating_add(1);
-    chain::validate_hf4_claim_call(&tx, candidate_height, store.hf4_activation_height)
+    chain::validate_hf4_claim_call(&tx, store.height.saturating_add(1), store.hf4_activation_height)
         .map_err(|e| e.to_string())?;
-    let bpp = tx.payloads.first().map(|p| p.statement.bpp()).unwrap_or(2);
-    let txid = tx.get_hash(bpp);
-    let state = store.reference_balance(&tx)?;
-    let mut scid_index_map: HashMap<[u8; 32], i32> = HashMap::new();
-    for (i, p) in tx.payloads.iter().enumerate() {
-        let proof = p
-            .proof
-            .as_ref()
-            .ok_or_else(|| format!("payload {i} has no proof"))?;
-        let mut stmt = p.statement.clone();
-        expand_statement(state, &mut stmt)?;
-        let index = *scid_index_map.get(&p.scid).unwrap_or(&0);
-        if !verify(&p.scid, index, &stmt, proof, &txid, p.burn_value) {
-            return Err(format!("payload {i} proof verification failed"));
-        }
-        scid_index_map.insert(p.scid, index + 1);
-    }
-    Ok(txid)
+    asset_rings::check_mixed_ring_policy(store, &tx)?;
+    asset_rings::expand(store, &mut tx)?;
+    asset_rings::verify_proofs(&tx)
 }
 
 // ---------------------------------------------------------------------------
