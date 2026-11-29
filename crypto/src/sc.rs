@@ -177,6 +177,11 @@ pub fn execute_sc_function(
         bl_topoheight,
         bl_timestamp,
     );
+    // Native fees cap storage work, including the serialized call arguments.
+    // A zero budget still reports storage use but does not impose a limit.
+    state.gas_store_limit = gasstorage_incoming.min(20_000) as i64;
+    state.gas_store_check = gasstorage_incoming != 0;
+    state.charge_storage_gas(scdata_bytes.len() as i64)?;
     // Wire incoming assets into the DVM state so DEROVALUE()/ASSETVALUE()
     // read them (Go sc.go:245-250 does state.Assets[asset] += value). Without
     // this, DEROVALUE() always returns 0 even when value is sent to the SC.
@@ -230,13 +235,8 @@ pub fn execute_sc_function(
         data_tree.transfers.extend(transfers.iter().cloned());
     }
 
-    let _ = (
-        w_sc_tree,
-        balance_at_start,
-        scdata_bytes,
-        gasstorage_incoming,
-    );
-    Ok((0, 0))
+    let _ = (w_sc_tree, balance_at_start);
+    Ok((0, state.gas_store_used as u64))
 }
 
 /// Seed a fresh TXStorage's raw_keys with the committed SC data tree so LOAD

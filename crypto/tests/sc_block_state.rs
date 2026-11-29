@@ -16,6 +16,87 @@ use dero_crypto::{
 };
 use std::collections::HashMap;
 
+#[test]
+fn contract_storage_budget_matches_native_across_local_function_calls() {
+    use dero_crypto::dvm::parse_smart_contract;
+    use dero_crypto::sc::{execute_sc_function, TreeWrapper};
+
+    let code = parse_smart_contract(
+        r#"
+Function Check() Uint64
+10 DIM result AS Uint64
+20 STORE("word", "abcdefghijklmnopqrstu")
+30 LET result = Inner()
+40 RETURN result
+End Function
+Function Inner() Uint64
+10 DIM word AS String
+20 LET word = LOAD("word")
+30 IF EXISTS("missing") == 0 THEN GOTO 50
+40 RETURN 1
+50 LET word = LOAD("prior")
+60 RETURN 0
+End Function"#,
+    )
+    .unwrap();
+    let mut data = TreeWrapper::new(Tree::new("data"));
+    let key = Variable::new_string("", "prior").marshal_binary();
+    let value = Variable::new_string("", &"q".repeat(30)).marshal_binary();
+    data.tree.put(&key, &value);
+    let initial_root = data.tree.hash();
+    let run = |data: &mut TreeWrapper, args: &[u8], fee| {
+        execute_sc_function(
+            &mut TreeWrapper::new(Tree::new("meta")),
+            data,
+            &[0x80; 32],
+            1,
+            1,
+            1,
+            &[2; 32],
+            &[3; 32],
+            &code,
+            "Check",
+            0,
+            &[0; 33],
+            &HashMap::new(),
+            args,
+            fee,
+        )
+    };
+    let args = Arguments(vec![
+        arg("SC_ACTION", DATA_UINT64, ArgValue::U64(0)),
+        arg("SC_ID", DATA_HASH, ArgValue::Hash([0x80; 32])),
+        arg("entrypoint", DATA_STRING, ArgValue::Str("Check".into())),
+    ])
+    .marshal_binary()
+    .unwrap();
+    // Pinned Go 3f1195c measured 72 bytes of arguments, 22 for the write,
+    // and 2 + 1 + 3 for reads from the current call, an absent key and disk.
+    assert_eq!(args.len(), 72);
+    let cost = 100;
+    assert_eq!(
+        run(&mut data, &args, cost - 1).unwrap_err(),
+        "Insufficient Storage Gas"
+    );
+    assert_eq!(data.tree.hash(), initial_root);
+    assert_eq!(run(&mut data, &args, cost).unwrap().1, cost);
+    assert_ne!(data.tree.hash(), initial_root);
+    assert_eq!(run(&mut data, &args, 0).unwrap().1, cost);
+
+    // Fees larger than the native cap cannot buy a larger storage budget.
+    let long = Arguments(vec![arg(
+        "memo",
+        DATA_STRING,
+        ArgValue::Str("x".repeat(20_000)),
+    )])
+    .marshal_binary()
+    .unwrap();
+    assert_eq!(
+        run(&mut data, &long, u64::MAX).unwrap_err(),
+        "Insufficient Storage Gas"
+    );
+}
+
 const CODE: &str = r#"
 Function Initialize() Uint64
 10 STORE("total", 0)

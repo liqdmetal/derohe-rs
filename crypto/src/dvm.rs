@@ -685,10 +685,15 @@ impl SharedState {
         }
     }
     pub fn consume_storage_gas(&mut self, c: i64) {
+        self.charge_storage_gas(c).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    pub(crate) fn charge_storage_gas(&mut self, c: i64) -> Result<(), String> {
         self.gas_store_used += c;
         if self.gas_store_check && self.gas_store_used > self.gas_store_limit {
-            panic!("Insufficient Storage Gas");
+            return Err("Insufficient Storage Gas".into());
         }
+        Ok(())
     }
 }
 
@@ -933,6 +938,7 @@ pub fn run_smart_contract_internal(
     // *state here — that would wipe the signer/chain_inputs (SIGNER() would
     // return empty). The caller's state is restored from dvm.state at the
     // end of this function.
+    dvm.state.store.state = None;
     dvm.state.store.state = Some(dvm.state.clone());
 
     // parse parameters into locals
@@ -965,8 +971,10 @@ pub fn run_smart_contract_internal(
     dvm.state.monitor_recursion += 1;
     let result = dvm.interpret_smart_contract();
     let result_var = dvm.return_value.clone();
-    let new_state = dvm.state.clone();
-    *state = new_state;
+    if let Some(storage_state) = dvm.state.store.state.take() {
+        dvm.state.gas_store_used = storage_state.gas_store_used;
+    }
+    *state = dvm.state;
     state.store.state = Some(state.clone());
     result?;
     Ok(result_var)
@@ -1757,6 +1765,8 @@ impl DVMInterpreter {
         // save interpreter state, run a fresh one
         let saved = std::mem::replace(&mut self.f, function_call.clone());
         let saved_locals = std::mem::replace(&mut self.locals, params);
+        let saved_ip = std::mem::take(&mut self.ip);
+        let saved_version = std::mem::take(&mut self.version);
         let saved_ret = std::mem::replace(
             &mut self.return_value,
             Variable {
@@ -1773,6 +1783,8 @@ impl DVMInterpreter {
         // restore
         self.f = saved;
         self.locals = saved_locals;
+        self.ip = saved_ip;
+        self.version = saved_version;
         self.return_value = saved_ret;
         result?;
         Ok(result_var)
@@ -1862,7 +1874,7 @@ fn builtin_load(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, St
         key: keyv,
     };
     let mut found = 0u64;
-    let result = dvm.state.store.load(&dkey, &mut found);
+    let result = dvm.state.store.try_load(&dkey, &mut found)?;
     if found == 0 {
         // Missing key: return 0 (matches Go DVM default for absent keys)
         return Ok(ExprValue::Uint64(0));
@@ -1885,7 +1897,7 @@ fn builtin_exists(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, 
         key: keyv,
     };
     let mut found = 0u64;
-    dvm.state.store.load(&dkey, &mut found);
+    dvm.state.store.try_load(&dkey, &mut found)?;
     Ok(ExprValue::Uint64(found))
 }
 
@@ -1898,7 +1910,7 @@ fn builtin_store(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<ExprValue, S
         balance: false,
         key,
     };
-    dvm.state.store.store(&dkey, &value);
+    dvm.state.store.try_store(&dkey, &value)?;
     Ok(ExprValue::Uint64(1))
 }
 
@@ -2016,7 +2028,9 @@ fn builtin_update_sc_code(dvm: &mut DVMInterpreter, args: &[Expr]) -> Result<Exp
                 balance: false,
                 key: Variable::new_string("", "C"),
             };
-            dvm.state.store.store(&dkey, &Variable::from_bytes("", s));
+            dvm.state
+                .store
+                .try_store(&dkey, &Variable::from_bytes("", s))?;
             Ok(ExprValue::Uint64(1))
         }
         _ => Ok(ExprValue::Uint64(0)),
@@ -2320,50 +2334,41 @@ impl DataKey {
 
 impl TXStorage {
     pub fn load(&mut self, dkey: &DataKey, found: &mut u64) -> Variable {
-        *found = 0;
+        self.try_load(dkey, found).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn try_load(&mut self, dkey: &DataKey, found: &mut u64) -> Result<Variable, String> {
         let kbytes = dkey.marshal_binary_panic();
-        if let Some(result) = self.raw_keys.get(&kbytes) {
+        let value = if let Some(bytes) = self.raw_keys.get(&kbytes) {
             *found = 1;
-            let value =
-                Variable::unmarshal_binary(result).unwrap_or_else(|_| panic!("corruption in DB"));
-            if let Some(state) = &mut self.state {
-                if value.length() > 10 {
-                    state.consume_storage_gas(value.length() / 10);
-                } else {
-                    state.consume_storage_gas(1);
-                }
-            }
-            return value;
-        }
-        // disk loader: raw_keys is pre-seeded by execute_sc_function with the
-        // committed SC data tree, so LOAD sees state STOREd by earlier calls.
-        // (execute_sc_function copies tree entries into raw_keys before run.)
-        if let Some(state) = &mut self.state {
-            let v = Variable {
+            Variable::unmarshal_binary(bytes).unwrap_or_else(|_| panic!("corruption in DB"))
+        } else {
+            *found = 0;
+            Variable {
                 name: String::new(),
                 vtype: Vtype::Invalid,
                 value_uint64: 0,
                 value_string: String::new(),
                 binary_value: None,
-            };
-            state.consume_storage_gas(1.max(v.length() / 10));
+            }
+        };
+        if let Some(state) = &mut self.state {
+            state.charge_storage_gas((value.length() / 10).max(1))?;
         }
-        Variable {
-            name: String::new(),
-            vtype: Vtype::Invalid,
-            value_uint64: 0,
-            value_string: String::new(),
-            binary_value: None,
-        }
+        Ok(value)
     }
 
     pub fn store(&mut self, dkey: &DataKey, v: &Variable) {
-        let kbytes = dkey.marshal_binary_panic();
-        let vbytes = v.marshal_binary();
+        self.try_store(dkey, v).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    fn try_store(&mut self, dkey: &DataKey, v: &Variable) -> Result<(), String> {
+        let bytes = v.marshal_binary();
         if let Some(state) = &mut self.state {
-            state.consume_storage_gas(vbytes.len() as i64);
+            state.charge_storage_gas(bytes.len() as i64)?;
         }
-        self.raw_keys.insert(kbytes, vbytes);
+        self.raw_keys.insert(dkey.marshal_binary_panic(), bytes);
+        Ok(())
     }
 
     pub fn delete(&mut self, dkey: &DataKey) {
