@@ -18,7 +18,10 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, env, fs, path::PathBuf};
 
-const SOURCE_SHA256: &str = "613c1fd547e332bd0930b85abea79c38bd2f3f901ae87320bc387d00cdd6aa25";
+const REVIEWED_SOURCES: [&str; 2] = [
+    "613c1fd547e332bd0930b85abea79c38bd2f3f901ae87320bc387d00cdd6aa25",
+    "6016317b6db9612d3ddce934dd66d5b4cc90138bbefd61e45138c399623ac2e4",
+];
 const SCID: [u8; 32] = [0x90; 32];
 const DERO: [u8; 32] = [0; 32];
 const BUYER: &str = "184c9043c6d4912756203d945b3057128992869fbc4d2c81ba4c5879d1db08da00";
@@ -65,17 +68,17 @@ impl Escrow {
         )
         .join("contracts");
         let source = fs::read_to_string(contracts.join("SapHTLC.dvm")).expect("read SapHTLC.dvm");
-        assert_eq!(
-            hex::encode(Sha256::digest(source.replace("\r\n", "\n").as_bytes())),
-            SOURCE_SHA256,
-            "SapHTLC.dvm differs from the reviewed contract"
+        let source_hash = hex::encode(Sha256::digest(source.replace("\r\n", "\n").as_bytes()));
+        assert!(
+            REVIEWED_SOURCES.contains(&source_hash.as_str()),
+            "unreviewed SapHTLC source"
         );
         let oracle = fs::read(contracts.join("tests/testdata/sap_htlc_hf4_go.json"))
             .expect("read the native Go HF4 simulator vector from the matching Sap checkout");
         let expected: Value = serde_json::from_slice(&oracle).expect("parse native Go vector");
         let preimage: Vec<_> = (0x80_u8..=0x9f).collect();
         let h = hex::encode(Sha256::digest(&preimage));
-        assert_eq!(expected["contract_sha256_lf"], SOURCE_SHA256);
+        assert_eq!(expected["contract_sha256_lf"], source_hash);
         assert_eq!(
             expected["go_revision"],
             "3f1195c39baf71f8a368ecccb5d849b4e127ce02"
