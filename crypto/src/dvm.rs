@@ -1457,6 +1457,13 @@ impl<'a> ExprParser<'a> {
     }
     fn parse_primary(&mut self) -> Result<Expr, String> {
         let t = self.next().ok_or("unexpected end")?;
+        if t == "(" {
+            let e = self.parse_expr()?;
+            if self.next().as_deref() != Some(")") {
+                return Err("expected closing parenthesis".into());
+            }
+            return Ok(Expr::Paren(Box::new(e)));
+        }
         // number literal (possibly negative)
         if let Ok(v) = parse_uint(&t) {
             return Ok(Expr::Int(v));
@@ -1488,13 +1495,6 @@ impl<'a> ExprParser<'a> {
                 }
             }
             return Ok(Expr::Call(t, args));
-        }
-        if t == "(" {
-            let e = self.parse_expr()?;
-            if self.peek() == Some(")") {
-                self.next();
-            }
-            return Ok(Expr::Paren(Box::new(e)));
         }
         // identifier
         Ok(Expr::Ident(t))
@@ -2515,6 +2515,27 @@ End Function"#;
     fn parse_missing_end() {
         let src = "Function hello() Uint64\n10 RETURN 0";
         assert!(parse_smart_contract(src).is_err());
+    }
+
+    #[test]
+    fn nested_grouping_in_arithmetic_and_call_arguments() {
+        let evaluate = |expression: &str| {
+            let code = format!("Function Quote() Uint64\n10 RETURN {expression}\nEnd Function");
+            let sc = parse_smart_contract(&code).unwrap();
+            let mut state = SharedState::new(&[0; 32], &[0; 32], &[0; 32], &[0; 33], 1, 1, 1);
+            run_smart_contract(&sc, "Quote", &mut state, &HashMap::new())
+        };
+        assert_eq!(
+            evaluate("(9 / 2) * 8 + ((9 % 2) * 8 + 3) / 2")
+                .unwrap()
+                .value_uint64,
+            37
+        );
+        assert_eq!(
+            evaluate("STRLEN((ITOA(((12 + 3)))))").unwrap().value_uint64,
+            2
+        );
+        assert!(evaluate("((12 + 3)").is_err());
     }
 
     #[test]
