@@ -66,6 +66,55 @@ impl Node {
 }
 
 #[test]
+fn raw_submission_aliases_use_the_same_verifier() {
+    let node = Node::new(true);
+    let error = node.rpc("DERO.SendRawTransaction", json!({"tx_as_hex":"01"}))["error"].clone();
+    assert_eq!(error["code"], -32000);
+    assert!(error["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("verification failed:"));
+    for (method, params) in [
+        ("sendrawtransaction", json!({"tx_as_hex":"01"})),
+        ("DERO.SubmitTX", json!({"blob":"01"})),
+        ("DERO.SubmitTX", json!({"txs":[{"tx":"01"}]})),
+    ] {
+        assert_eq!(node.rpc(method, params)["error"], error);
+    }
+    assert!(node.pool.lock().unwrap().txs.is_empty());
+}
+
+#[test]
+fn wallet_ring_candidates_use_the_requested_network_and_asset() {
+    let key =
+        hex::decode("184c9043c6d4912756203d945b3057128992869fbc4d2c81ba4c5879d1db08da00").unwrap();
+    let asset_key =
+        hex::decode("079f2dba31467392b8eb1a80b356f7d86d4a25fa606aa9f70b2f1234381acc3301").unwrap();
+    for simulator in [true, false] {
+        let node = Node::new(simulator);
+        node.append(vec![]);
+        {
+            let mut st = node.store.lock().unwrap();
+            st.balance.put(&key, b"registered");
+            let mut assets = dero_crypto::graviton::Tree::new("asset");
+            assets.put(&asset_key, b"registered for this asset");
+            assets.put(b"contract variable", b"not an account");
+            st.sc_data_trees.insert([5; 32], assets);
+            st.snapshot();
+        }
+        let expected = compressed_to_address_for_network(&key, !simulator).unwrap();
+        let reply = node.rpc("DERO.GetRandomAddress", json!({}));
+        assert_eq!(reply["result"]["address"], json!([expected]));
+        assert_eq!(reply["result"]["status"], "OK");
+        let asset_reply = node.rpc("DERO.GetRandomAddress", json!({"scid":hex::encode([5;32])}));
+        let asset_address = compressed_to_address_for_network(&asset_key, !simulator).unwrap();
+        assert_eq!(asset_reply["result"]["address"], json!([asset_address]));
+        let absent = node.rpc("DERO.GetRandomAddress", json!({"scid":hex::encode([7;32])}));
+        assert_eq!(absent["result"]["address"], json!([]));
+    }
+}
+
+#[test]
 fn ordered_mined_pool_missing_and_duplicate_ids() {
     let node = Node::new(true);
     node.append(vec![]);

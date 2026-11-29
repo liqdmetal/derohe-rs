@@ -51,6 +51,8 @@ mod sc_rpc;
 mod sc_views;
 #[path = "node/simulator_genesis.rs"]
 mod simulator_genesis;
+#[path = "node/simulator_producer.rs"]
+mod simulator_producer;
 #[path = "node/tx_rpc.rs"]
 mod tx_rpc;
 
@@ -409,37 +411,30 @@ impl ChainStore {
             .map(|(_, _, b, _)| b)
     }
 
+    fn reference_balance(&self, tx: &Transaction) -> Result<&Tree, String> {
+        let root = tx.payloads.first().ok_or("tx has no payloads")?.statement.roothash;
+        if tx.payloads.iter().any(|p| p.statement.roothash != root) {
+            return Err("payloads reference different state roots".into());
+        }
+        let index = usize::try_from(tx.height)
+            .ok()
+            .filter(|&i| {
+                self.blocks.get(i).is_some_and(|(b, _)| b.get_hash() == tx.blid)
+            })
+            .or_else(|| self.blocks.iter().rposition(|(b, _)| b.get_hash() == tx.blid))
+            .ok_or("transaction references a block outside the canonical chain")?;
+        if self.roothashes.get(index) != Some(&root) {
+            return Err(format!("transaction reference state root mismatch at {index}"));
+        }
+        self.balance_at_roothash(&root)
+            .ok_or_else(|| sc_sync::REFERENCE_STATE_UNAVAILABLE.to_owned())
+    }
+
     fn bind_reference_rings(&self, transactions: &mut [Transaction]) -> Result<(), String> {
         for tx in transactions {
-            let Some(first) = tx.payloads.first() else {
-                continue;
-            };
-            let root = first.statement.roothash;
-            if tx.payloads.iter().any(|p| p.statement.roothash != root) {
-                return Err("payloads reference different state roots".into());
+            if !tx.payloads.is_empty() {
+                chain::bind_native_ring_members(tx, self.reference_balance(tx)?)?;
             }
-            let index = usize::try_from(tx.height)
-                .ok()
-                .filter(|&i| {
-                    self.blocks
-                        .get(i)
-                        .is_some_and(|(b, _)| b.get_hash() == tx.blid)
-                })
-                .or_else(|| {
-                    self.blocks
-                        .iter()
-                        .rposition(|(b, _)| b.get_hash() == tx.blid)
-                })
-                .ok_or("transaction references a block outside the canonical chain")?;
-            if self.roothashes.get(index) != Some(&root) {
-                return Err(format!(
-                    "transaction reference state root mismatch at {index}"
-                ));
-            }
-            let tree = self
-                .balance_at_roothash(&root)
-                .ok_or(sc_sync::REFERENCE_STATE_UNAVAILABLE)?;
-            chain::bind_native_ring_members(tx, tree)?;
         }
         Ok(())
     }
@@ -686,19 +681,7 @@ fn verify_raw_tx(store: &ChainStore, raw: &[u8]) -> Result<[u8; 32], String> {
         .map_err(|e| e.to_string())?;
     let bpp = tx.payloads.first().map(|p| p.statement.bpp()).unwrap_or(2);
     let txid = tx.get_hash(bpp);
-    if tx.payloads.is_empty() {
-        return Err("tx has no payloads".into());
-    }
-    // the state the tx was built on: match the statement's roothash against
-    // the recent snapshots (the live trees advance every mined block)
-    let stmt_rh: [u8; 32] = tx.payloads[0]
-        .statement
-        .roothash
-        .try_into()
-        .map_err(|_| "bad roothash".to_string())?;
-    let state = store
-        .balance_at_roothash(&stmt_rh)
-        .ok_or_else(|| "tx references a state older than the snapshot window".to_string())?;
+    let state = store.reference_balance(&tx)?;
     let mut scid_index_map: HashMap<[u8; 32], i32> = HashMap::new();
     for (i, p) in tx.payloads.iter().enumerate() {
         let proof = p
@@ -1029,15 +1012,10 @@ fn handle_rpc(
             }
         }
         "DERO.GetRandomAddress" => {
-            // serve the registered addresses (tree keys -> bech32); return
-            // up to 32 so wallets have enough distinct ring candidates
-            let mut addrs: Vec<String> = dero_crypto::graviton::tree_keys(&st.balance)
-                .iter()
-                .filter_map(|k| dero_crypto::rpc_addr::compressed_to_address(k).ok())
-                .collect();
-            addrs.sort();
-            addrs.truncate(32);
-            serde_json::json!({"address": addrs})
+            match encrypted_balance::random_addresses(&st, &params, !miner.simulator) {
+                Ok(addresses) => serde_json::json!({"address": addresses, "status": "OK"}),
+                Err(e) => return json_err_id(-32000, &e, id),
+            }
         }
         "DERO.GetRegistrations" => {
             let keys: Vec<String> = dero_crypto::graviton::tree_keys(&st.balance)
@@ -1074,17 +1052,12 @@ fn handle_rpc(
             Ok(snapshot) => snapshot,
             Err(error) => return json_err_id(-32000, &error, id),
         },
-        "DERO.SubmitTX" => {
-            // accept both {"blob": "hex"} and {"txs": [{"tx": "hex"}]}
-            let blob_hex = params["blob"]
-                .as_str()
-                .or_else(|| {
-                    params["txs"]
-                        .as_array()
-                        .and_then(|a| a.get(0))
-                        .and_then(|t| t["tx"].as_str())
-                })
-                .unwrap_or("");
+        "DERO.SendRawTransaction" | "sendrawtransaction" | "DERO.SubmitTX" => {
+            let blob_hex = if method == "DERO.SubmitTX" {
+                params["blob"].as_str().or_else(|| params["txs"][0]["tx"].as_str())
+            } else {
+                params["tx_as_hex"].as_str()
+            }.unwrap_or("");
             if blob_hex.is_empty() {
                 return json_err_id(-32000, "no tx blob", id);
             }
@@ -1617,6 +1590,9 @@ fn main() {
     let mut extra_peers: Vec<String> = Vec::new();
     let mut port: u16 = 26000;
     let mut mine = false;
+    let mut simulator_v4_at = None;
+    let mut mine_once = false;
+    let mut on_demand = false;
     let mut mine_interval_ms: u64 = 2000;
     let mut simulator = true; // simulator mode: skip proof verification (matches reference simnode laxity)
     let mut miner_addr = String::new();
@@ -1645,6 +1621,19 @@ fn main() {
                 port = args[i].parse().unwrap_or(26000);
             }
             "--mine" => mine = true,
+            "--simulator-v4-at" => {
+                i += 1;
+                simulator_v4_at = args
+                    .get(i)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|h| *h >= 2);
+                if simulator_v4_at.is_none() {
+                    eprintln!("--simulator-v4-at requires a height of at least 2");
+                    std::process::exit(1);
+                }
+            }
+            "--mine-once" => mine_once = true,
+            "--mine-on-demand" => on_demand = true,
             "--mine-interval-ms" => {
                 i += 1;
                 mine_interval_ms = args[i].parse().unwrap_or(2000);
@@ -1675,12 +1664,19 @@ fn main() {
             }
             "--mainnet" => simulator = false, // verify proofs strictly
             "--help" => {
-                println!("dero-node [--peer URL] [--peers a,b] [--port N] [--mine] [--miner ADDR] [--seed WORDS] [--data-dir DIR] [--p2p-port N] [--mine-interval-ms N] [--mainnet]");
+                println!("dero-node [--peer URL] [--peers a,b] [--port N] [--mine] [--miner ADDR] [--seed WORDS] [--data-dir DIR] [--p2p-port N] [--mine-interval-ms N] [--mainnet] [--simulator-v4-at N [--mine-once | --mine-on-demand]]");
                 return;
             }
             _ => {}
         }
         i += 1;
+    }
+    if (simulator_v4_at.is_some() && (!mine || !simulator))
+        || ((mine_once || on_demand) && simulator_v4_at.is_none())
+        || (mine_once && on_demand)
+    {
+        eprintln!("the v4 producer requires simulator --mine with optional --mine-once or --mine-on-demand");
+        std::process::exit(1);
     }
     let mut peers = extra_peers;
     peers.push(peer.clone());
@@ -1759,6 +1755,14 @@ fn main() {
             Ok(n) => println!("synced {n} blocks from {peer} (height {})", st.height),
             Err(e) => {
                 eprintln!("sync error: {e}");
+                std::process::exit(1);
+            }
+        }
+        if let Some(v4_at) = simulator_v4_at {
+            let check = parse_addr(&miner_addr)
+                .and_then(|addr| simulator_producer::check_chain(&st, v4_at, &addr));
+            if let Err(e) = check {
+                eprintln!("simulator producer: {e}");
                 std::process::exit(1);
             }
         }
@@ -1865,112 +1869,48 @@ fn main() {
             secret,
         };
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(mine_interval_ms));
-            let ts = std::time::SystemTime::now()
+            if on_demand {
+                let mut command = String::new();
+                match std::io::stdin().read_line(&mut command) {
+                    Ok(0) => break,
+                    Ok(_) if command.trim() == "mine" => {}
+                    Ok(_) => {
+                        eprintln!("expected mine on stdin");
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("mine trigger: {e}");
+                        break;
+                    }
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(mine_interval_ms));
+            }
+            let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as u64;
             let mut st = store.lock().unwrap();
-            let mp = mempool.lock().unwrap();
-            let mut blk = miner.build_block(&st, &mp, ts);
-            // pull the included txs' blobs out of the mempool BEFORE dropping
-            let mut txs: Vec<Transaction> = blk
-                .tx_hashes
-                .iter()
-                .filter_map(|h| mp.txs.get(h).cloned())
-                .collect();
-            let raw_txs: Vec<Vec<u8>> = blk
-                .tx_hashes
-                .iter()
-                .filter_map(|h| mp.raw.get(h).cloned())
-                .collect();
-            if let Err(e) = st.bind_reference_rings(&mut txs) {
-                eprintln!("cannot resolve transaction reference: {e}");
-                continue;
-            }
-            // remove included txs from the mempool (they're now in the block)
-            let included: Vec<[u8; 32]> = blk.tx_hashes.clone();
-            drop(mp);
-            let mut mp2 = mempool.lock().unwrap();
-            for h in &included {
-                mp2.txs.remove(h);
-                mp2.raw.remove(h);
-            }
-            drop(mp2);
-            // mine it (simulator: no PoW)
-            let sim_miner = Miner {
-                address: addr,
-                simulator: true,
-                secret: None,
-            };
-            sim_miner.solve(&mut blk);
-            let genesis = blk.height == 0;
-            let k0 = st.k0_floor;
-            let hf4_activation_height = st.hf4_activation_height;
-            let ChainStore {
-                balance,
-                sc_meta,
-                sc_data_trees,
-                ..
-            } = &mut *st;
-            match chain::add_complete_block(
-                balance,
-                sc_meta,
-                &blk,
-                &txs,
-                blk.height,
-                genesis,
-                k0,
-                hf4_activation_height,
-                sc_data_trees,
-            ) {
-                Ok((_, _, _, sc_data)) => {
-                    let rh = {
-                        let b = st.balance.hash();
-                        let m = st.sc_meta.hash();
-                        let mut o = [0u8; 32];
-                        for i in 0..32 {
-                            o[i] = b[i] ^ m[i];
-                        }
-                        o
-                    };
-                    for (scid, tree) in sc_data {
-                        if std::env::var("SC_DEBUG").is_ok() {
-                            eprintln!(
-                                "mine: SC data tree for {} ({} keys)",
-                                hex::encode(&scid[..8]),
-                                dero_crypto::graviton::tree_keys(&tree).len()
-                            );
-                        }
-                        st.sc_data_trees.insert(scid, tree.clone());
-                        // the SC's data tree is also its TOKEN balance tree
-                        // (per-SCID tree holds code/vars AND asset balances)
-                        st.token_trees.insert(scid, tree);
-                    }
-                    st.blocks.push((blk.clone(), txs));
-                    st.roothashes.push(rh);
-                    st.height = blk.height;
-                    st.snapshot();
-                    st.txids.push(blk.tx_hashes.clone());
-                    st.raw_txs.push(raw_txs); // original wire blobs (bpp-correct)
+            let mut mp = mempool.lock().unwrap();
+            let result = simulator_producer::mine(&miner, &mut st, &mut mp, now, simulator_v4_at)
+                .and_then(|id| {
+                    st.checkpoint_tip(&data_dir)?;
                     if !data_dir.is_empty() {
-                        if let Err(e) = st.checkpoint_tip(&data_dir) {
-                            eprintln!("save error: {e}");
-                        }
-                        // persist the mempool too (after mining, txs removed)
-                        let mps = mempool.lock().unwrap();
-                        if let Err(e) = st.save_mempool(&data_dir, &mps) {
-                            eprintln!("save mempool error: {e}");
-                        }
-                        drop(mps);
+                        st.save_mempool(&data_dir, &mp)?;
                     }
-                    println!(
-                        "mined block h{} {}",
-                        blk.height,
-                        hex::encode(&blk.get_hash()[..8])
-                    );
+                    Ok(id)
+                });
+            match result {
+                Ok(id) => println!("mined block h{} {}", st.height, hex::encode(id)),
+                Err(e) => {
+                    eprintln!("mine: {e}");
+                    if mine_once {
+                        std::process::exit(1);
+                    }
                 }
-                Err(e) => eprintln!("mine apply err: {e}"),
+            }
+            if mine_once {
+                break;
             }
         }
     } else {

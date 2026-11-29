@@ -141,9 +141,10 @@ pub fn decode_balance(
     if point.is_zero() {
         return Ok(0);
     }
-    let max = 1u64 << max_bits.min(63);
-    let m: u64 = 1 << 20; // 1M baby steps (~32MB table)
-                          // baby table: j*G for j in [1, m)
+    let bits = max_bits.min(63);
+    let max = 1u64 << bits;
+    let m = 1u64 << bits.div_ceil(2).min(20);
+    // Baby steps j*G for j in [1, m). Check the identity separately below.
     let mut baby: HashMap<[u8; 33], u64> = HashMap::with_capacity(m as usize);
     let mut cur = g;
     for j in 1..m {
@@ -155,6 +156,9 @@ pub fn decode_balance(
     let mut cur = point;
     let giant = (max + m - 1) / m;
     for i in 0..giant {
+        if cur.is_zero() {
+            return Ok(i * m);
+        }
         if let Some(j) = baby.get(&encode_compressed(&cur)) {
             return Ok(i * m + j);
         }
@@ -168,6 +172,24 @@ pub fn decode_balance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn balance_decode_recovers_exact_giant_steps_and_respects_the_bound() {
+        use crate::elgamal::ElGamal;
+        let secret = Fr::from(7u64);
+        let public = base_g() * secret;
+        for amount in [0, 1, 15, 16, 32, 255, 256] {
+            let mut value = [0; 32];
+            value[24..].copy_from_slice(&(amount as u64).to_be_bytes());
+            let ciphertext = ElGamal::commit(&public, &value, &[1; 32]);
+            let got = decode_balance(&ciphertext, &secret, 8);
+            if amount < 256 {
+                assert_eq!(got.unwrap(), amount);
+            } else {
+                assert!(got.is_err());
+            }
+        }
+    }
 
     #[test]
     fn reduced_hash_deterministic() {

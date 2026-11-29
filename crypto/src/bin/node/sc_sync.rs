@@ -31,6 +31,13 @@ pub(super) fn verify_body_commitment(block: &Block, bodies: &[Vec<u8>]) -> Resul
     if bodies.len() != block.tx_hashes.len() {
         return Err("incomplete transaction bodies for v4 commitment".into());
     }
+    if body_commitment(bodies) != block.proof {
+        return Err("block transaction-body commitment mismatch".into());
+    }
+    Ok(())
+}
+
+pub(super) fn body_commitment(bodies: &[Vec<u8>]) -> Hash {
     use dero_crypto::balance_serdes::uvarint_encode;
     use sha2::{Digest, Sha256};
 
@@ -41,11 +48,7 @@ pub(super) fn verify_body_commitment(block: &Block, bodies: &[Vec<u8>]) -> Resul
         digest.update(uvarint_encode(body.len() as u64));
         digest.update(body);
     }
-    let actual: Hash = digest.finalize().into();
-    if actual != block.proof {
-        return Err("block transaction-body commitment mismatch".into());
-    }
-    Ok(())
+    digest.finalize().into()
 }
 
 fn fetch_block(rpc: &mut Rpc, height: u64) -> Result<PeerBlock, String> {
@@ -349,7 +352,7 @@ fn migration_id() -> Hash {
     id
 }
 
-fn apply_complete(
+pub(super) fn apply_complete(
     store: &mut ChainStore,
     block: Block,
     mut txs: Vec<Transaction>,

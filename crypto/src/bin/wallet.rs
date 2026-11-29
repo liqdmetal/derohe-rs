@@ -71,10 +71,69 @@ fn sc_options(tokens: &[String], call: bool) -> Result<ScOptions, String> {
     Ok(opts)
 }
 
+fn balance_height(options: &[String]) -> Result<i64, &'static str> {
+    match options {
+        [] => Ok(-1),
+        [flag, value] if flag == "--topoheight" => value
+            .parse::<i64>()
+            .ok()
+            .filter(|height| *height >= 0)
+            .ok_or("expected a nonnegative topoheight"),
+        _ => Err("expected --balance [--topoheight N] <daemon>"),
+    }
+}
+
+fn read_balance(
+    daemon: &str,
+    requested: i64,
+    sender: &[u8; 33],
+    secret: &Fr,
+) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    let info = json_rpc(daemon, "DERO.GetInfo", json!({}));
+    let testnet = info["result"]["testnet"]
+        .as_bool()
+        .ok_or("daemon did not identify the network")?;
+    let address = dero_crypto::rpc_addr::compressed_to_address_for_network(sender, !testnet)?;
+    let reply = json_rpc(
+        daemon,
+        "DERO.GetEncryptedBalance",
+        json!({
+            "address": address, "scid": "0".repeat(64), "topoheight": requested,
+        }),
+    );
+    let row = reply
+        .get("result")
+        .ok_or_else(|| format!("balance query failed: {}", reply["error"]))?;
+    let topo = row["topoheight"]
+        .as_i64()
+        .filter(|h| *h >= 0)
+        .ok_or("missing balance topoheight")?;
+    if requested >= 0 && requested != topo {
+        return Err("daemon returned a different topoheight".into());
+    }
+    let height = row["height"].as_u64().ok_or("missing block height")?;
+    let blockhash = row["blockhash"]
+        .as_str()
+        .ok_or("missing balance block hash")?;
+    let mut hash = [0u8; 32];
+    hex::decode_to_slice(blockhash, &mut hash).map_err(|_| "invalid balance block hash")?;
+    let raw = hex::decode(row["data"].as_str().ok_or("missing encrypted balance")?)
+        .map_err(|e| e.to_string())?;
+    let ciphertext = dero_crypto::balance_serdes::NonceBalance::deserialize(&raw)?.balance;
+    let amount = dero_crypto::wallet::decode_balance(&ciphertext, secret, 44)?;
+    Ok(
+        json!({"address":address, "balance_atomic":amount, "height":height,
+              "topoheight":topo, "blockhash":hex::encode(hash)}),
+    )
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 5 {
+    let reading = args.get(2).is_some_and(|arg| arg == "--balance");
+    if args.len() < 4 || (!reading && args.len() < 5) {
         eprintln!("usage: wallet.exe <words> <dest> <amount> <daemon>");
+        eprintln!("       wallet.exe <words|-> --balance [--topoheight N] <daemon>");
         eprintln!("       wallet.exe <words|-> --sc-install <code> [--ringsize 2|4] [--sc-deposit atomic] <daemon>");
         eprintln!("       wallet.exe <words|-> --sc-call <scid> <entrypoint> [--arg k=v] [--ringsize 2|4] [--sc-deposit atomic] <daemon>");
         std::process::exit(1);
@@ -89,6 +148,33 @@ fn main() {
     } else {
         &args[1]
     };
+    let daemon = args.last().unwrap().clone();
+    let seed = words_to_key(
+        &words
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+    )
+    .expect("words_to_key");
+    let mut le = [0u8; 32];
+    for i in 0..32 {
+        le[i] = seed[31 - i];
+    }
+    let secret = Fr::from_le_bytes_mod_order(&le);
+    let sender_comp = encode_compressed(&base_g().mul_bigint(secret.into_bigint()));
+    if reading {
+        let balance = balance_height(&args[3..args.len() - 1])
+            .map_err(str::to_owned)
+            .and_then(|height| read_balance(&daemon, height, &sender_comp, &secret));
+        match balance {
+            Ok(value) => println!("{value}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
     let sc_install = args.len() >= 5 && args[2] == "--sc-install";
     let sc_call = args.len() >= 6 && args[2] == "--sc-call";
     let burn = args.len() >= 5 && args[2] == "--burn";
@@ -130,23 +216,6 @@ fn main() {
     let ring_size = options
         .ring
         .unwrap_or(if sc_install || sc_call { 4 } else { 8 });
-    let daemon = args.last().unwrap().clone();
-
-    // 1. derive the wallet keys
-    let seed = words_to_key(
-        &words
-            .split_whitespace()
-            .map(|w| w.to_string())
-            .collect::<Vec<_>>(),
-    )
-    .expect("words_to_key");
-    let mut le = [0u8; 32];
-    for i in 0..32 {
-        le[i] = seed[31 - i];
-    }
-    let secret = Fr::from_le_bytes_mod_order(&le);
-    let sender = base_g().mul_bigint(secret.into_bigint());
-    let sender_comp = encode_compressed(&sender);
     println!("sender:   {}", hex::encode(&sender_comp[..16]));
 
     // 2. fetch a ring from the daemon (GetRandomAddress)
@@ -443,6 +512,20 @@ fn json_rpc(daemon: &str, method: &str, params: serde_json::Value) -> serde_json
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn historical_balance_requires_one_exact_nonnegative_topoheight() {
+        assert_eq!(balance_height(&[]), Ok(-1));
+        let args = |n: &str| vec!["--topoheight".to_string(), n.to_string()];
+        assert_eq!(balance_height(&args("0")), Ok(0));
+        assert_eq!(
+            balance_height(&args("9007199254740993")),
+            Ok(9007199254740993)
+        );
+        assert!(balance_height(&args("-1")).is_err());
+        assert!(balance_height(&args("1.2")).is_err());
+        assert!(balance_height(&["--topoheight".into()]).is_err());
+    }
     fn parse(items: &[&str]) -> Result<ScOptions, String> {
         sc_options(
             &items.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
