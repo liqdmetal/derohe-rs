@@ -334,6 +334,35 @@ mod tests {
     }
 
     #[test]
+    fn b2_rounding_vector_pins_the_unresolved_schedule_choice() {
+        // This mirrors the Go reference policy path: floor(source * B / E),
+        // then floor(integer_entitlement * epoch / N). The Freebuff draft's
+        // combined floor is a distinct candidate. Keep both visible without
+        // treating either formula as the approved consensus specification.
+        // The Go test exercises its policy/release functions; these copied
+        // values make the same small vector visible on the Rust side.
+        let (budget, eligible_total, source_amount, epochs) = (19u64, 20u64, 2u64, 4u64);
+        let entitlement =
+            (u128::from(source_amount) * u128::from(budget) / u128::from(eligible_total)) as u64;
+        assert_eq!(entitlement, 1);
+
+        let epoch = 3u64;
+        let go_two_stage =
+            (u128::from(entitlement) * u128::from(epoch) / u128::from(epochs)) as u64;
+        let combined_floor = (u128::from(budget) * u128::from(source_amount) * u128::from(epoch)
+            / (u128::from(eligible_total) * u128::from(epochs)))
+            as u64;
+        assert_eq!(go_two_stage, 0);
+        assert_eq!(combined_floor, 1);
+
+        let go_final = (u128::from(entitlement) * u128::from(epochs) / u128::from(epochs)) as u64;
+        let combined_final = (u128::from(budget) * u128::from(source_amount) * u128::from(epochs)
+            / (u128::from(eligible_total) * u128::from(epochs)))
+            as u64;
+        assert_eq!((go_final, combined_final), (1, 1));
+    }
+
+    #[test]
     fn decoders_refuse_cross_version_truncation_and_trailing_bytes() {
         let (v1, _) = vector("claim_record_v1");
         let (v2, _) = vector("claim_record_v2");
