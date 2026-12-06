@@ -1,0 +1,464 @@
+{
+  "_comment": [
+    "HF4 B2 release-schedule vectors. Consumed by crypto/src/hf4_schedule.rs.",
+    "Every number is a decimal string because u64 does not survive JSON doubles.",
+    "The policy each entry uses is the pinned B2 shape {B:19, S:20, W:2, T:4} unless it overrides a field.",
+    "Source of truth: C:/testingtemp/hf4-g8-b2/B2-DESIGN.md, itself measured against the Go reference",
+    "dvm/hf4_claim_policy.go + dvm/hf4_claim_release.go on feat/hf4-foundation (schedule helper hoisted in 66d7d0f)."
+  ],
+  "vectors": [
+    {
+      "name": "mul_div_floor_exact",
+      "op": "mul_div_floor",
+      "a": "400",
+      "b": "3",
+      "d": "4",
+      "expect": { "ok": "300" }
+    },
+    {
+      "name": "mul_div_floor_rounds_down",
+      "op": "mul_div_floor",
+      "a": "999",
+      "b": "999",
+      "d": "1000",
+      "expect": { "ok": "998" }
+    },
+    {
+      "name": "mul_div_floor_zero_product",
+      "op": "mul_div_floor",
+      "a": "0",
+      "b": "18446744073709551615",
+      "d": "1",
+      "expect": { "ok": "0" }
+    },
+    {
+      "name": "mul_div_floor_zero_divisor",
+      "op": "mul_div_floor",
+      "a": "1",
+      "b": "0",
+      "d": "0",
+      "expect": { "err": "ZeroDivisor" }
+    },
+    {
+      "name": "mul_div_floor_accept_boundary_quotient_is_u64_max",
+      "op": "mul_div_floor",
+      "a": "18446744073709551615",
+      "b": "4",
+      "d": "4",
+      "expect": { "ok": "18446744073709551615" }
+    },
+    {
+      "name": "mul_div_floor_refuse_quotient_one_past_u64_max",
+      "op": "mul_div_floor",
+      "a": "18446744073709551615",
+      "b": "18446744073709551615",
+      "d": "1",
+      "expect": { "err": "QuotientExceedsU64" }
+    },
+    {
+      "name": "mul_div_floor_refuse_wrapped_product",
+      "op": "mul_div_floor",
+      "a": "4294967296",
+      "b": "4294967296",
+      "d": "1",
+      "expect": { "err": "QuotientExceedsU64" }
+    },
+    {
+      "name": "mul_div_floor_accept_huge_product_small_quotient",
+      "op": "mul_div_floor",
+      "a": "4294967296",
+      "b": "4294967296",
+      "d": "18446744073709551615",
+      "expect": { "ok": "1" }
+    },
+    {
+      "name": "mul_div_floor_two_to_the_63_times_three",
+      "op": "mul_div_floor",
+      "a": "9223372036854775808",
+      "b": "3",
+      "d": "3",
+      "expect": { "ok": "9223372036854775808" }
+    },
+    {
+      "name": "mul_div_floor_max_times_two_over_three",
+      "op": "mul_div_floor",
+      "a": "18446744073709551615",
+      "b": "2",
+      "d": "3",
+      "expect": { "ok": "12297829382473034410" }
+    },
+    {
+      "name": "mul_div_floor_max_times_one_over_four",
+      "op": "mul_div_floor",
+      "a": "18446744073709551615",
+      "b": "1",
+      "d": "4",
+      "expect": { "ok": "4611686018427387903" }
+    },
+    {
+      "name": "entitlement_pinned_one_point_nine_floors_to_one",
+      "op": "entitlement",
+      "source_amount": "2",
+      "expect": { "ok": "1" }
+    },
+    {
+      "name": "entitlement_pinned_zero_point_nine_five_floors_to_zero",
+      "op": "entitlement",
+      "source_amount": "1",
+      "expect": { "ok": "0" }
+    },
+    {
+      "name": "entitlement_pinned_full_eligible_total",
+      "op": "entitlement",
+      "source_amount": "20",
+      "expect": { "ok": "19" }
+    },
+    {
+      "name": "entitlement_refuses_zero_source",
+      "op": "entitlement",
+      "source_amount": "0",
+      "expect": { "err": "SourceOutOfRange" }
+    },
+    {
+      "name": "entitlement_refuses_source_above_eligible_total",
+      "op": "entitlement",
+      "source_amount": "21",
+      "expect": { "err": "SourceOutOfRange" }
+    },
+    {
+      "name": "entitlement_worked_example_nine_nine_nine",
+      "op": "entitlement",
+      "policy": {
+        "budget": "400",
+        "eligible_total": "1000",
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "release_epochs": "4"
+      },
+      "source_amount": "999",
+      "expect": { "ok": "399" }
+    },
+    {
+      "name": "entitlement_budget_equals_eligible_total_floors_dust",
+      "op": "entitlement",
+      "policy": {
+        "budget": "999",
+        "eligible_total": "1000",
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "release_epochs": "4"
+      },
+      "source_amount": "999",
+      "expect": { "ok": "998" }
+    },
+    {
+      "name": "entitlement_budget_equals_eligible_total_full_balance",
+      "op": "entitlement",
+      "policy": {
+        "budget": "999",
+        "eligible_total": "1000",
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "release_epochs": "4"
+      },
+      "source_amount": "1000",
+      "expect": { "ok": "999" }
+    },
+    {
+      "name": "entitlement_worked_example_full",
+      "op": "entitlement",
+      "policy": {
+        "budget": "400",
+        "eligible_total": "1000",
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "release_epochs": "4"
+      },
+      "source_amount": "1000",
+      "expect": { "ok": "400" }
+    },
+    {
+      "name": "entitlement_refuses_budget_above_eligible_total",
+      "op": "entitlement",
+      "policy": {
+        "budget": "1001",
+        "eligible_total": "1000",
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "release_epochs": "4"
+      },
+      "source_amount": "1000",
+      "expect": { "err": "InvalidBudget" }
+    },
+    {
+      "name": "epoch_one_due_at_activation",
+      "op": "epoch",
+      "topo_height": "5000",
+      "activation_topo_height": "5000",
+      "policy": {
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "budget": "400",
+        "eligible_total": "1000"
+      },
+      "expect": { "ok": "1" }
+    },
+    {
+      "name": "epoch_one_holds_to_the_last_topo_of_the_first_span",
+      "op": "epoch",
+      "topo_height": "5009",
+      "activation_topo_height": "5000",
+      "policy": {
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "budget": "400",
+        "eligible_total": "1000"
+      },
+      "expect": { "ok": "1" }
+    },
+    {
+      "name": "epoch_two_starts_one_span_after_activation",
+      "op": "epoch",
+      "topo_height": "5010",
+      "activation_topo_height": "5000",
+      "policy": {
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "budget": "400",
+        "eligible_total": "1000"
+      },
+      "expect": { "ok": "2" }
+    },
+    {
+      "name": "epoch_refuses_pre_activation_topo",
+      "op": "epoch",
+      "topo_height": "4999",
+      "activation_topo_height": "5000",
+      "policy": {
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "budget": "400",
+        "eligible_total": "1000"
+      },
+      "expect": { "err": "TopoBeforeActivation" }
+    },
+    {
+      "name": "epoch_pinned_three",
+      "op": "epoch",
+      "topo_height": "4",
+      "activation_topo_height": "0",
+      "expect": { "ok": "3" }
+    },
+    {
+      "name": "epoch_pinned_saturates_at_release_epochs",
+      "op": "epoch",
+      "topo_height": "6",
+      "activation_topo_height": "0",
+      "expect": { "ok": "4" }
+    },
+    {
+      "name": "epoch_pinned_saturates_at_u64_max_topo",
+      "op": "epoch",
+      "topo_height": "18446744073709551615",
+      "activation_topo_height": "0",
+      "expect": { "ok": "4" }
+    },
+    {
+      "name": "release_amount_worked_example_epoch_zero",
+      "op": "release_amount",
+      "entitlement": "400",
+      "epoch": "0",
+      "policy": {
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "budget": "400",
+        "eligible_total": "1000"
+      },
+      "expect": { "ok": "0" }
+    },
+    {
+      "name": "release_amount_worked_example_epoch_one",
+      "op": "release_amount",
+      "entitlement": "400",
+      "epoch": "1",
+      "policy": {
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "budget": "400",
+        "eligible_total": "1000"
+      },
+      "expect": { "ok": "100" }
+    },
+    {
+      "name": "release_amount_worked_example_epoch_three",
+      "op": "release_amount",
+      "entitlement": "400",
+      "epoch": "3",
+      "policy": {
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "budget": "400",
+        "eligible_total": "1000"
+      },
+      "expect": { "ok": "300" }
+    },
+    {
+      "name": "release_amount_worked_example_final",
+      "op": "release_amount",
+      "entitlement": "400",
+      "epoch": "4",
+      "policy": {
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "budget": "400",
+        "eligible_total": "1000"
+      },
+      "expect": { "ok": "400" }
+    },
+    {
+      "name": "release_amount_two_stage_floors_entitlement_one_to_zero_at_epoch_three",
+      "op": "release_amount",
+      "entitlement": "1",
+      "epoch": "3",
+      "expect": { "ok": "0" }
+    },
+    {
+      "name": "release_amount_two_stage_pays_entitlement_one_only_at_the_final_epoch",
+      "op": "release_amount",
+      "entitlement": "1",
+      "epoch": "4",
+      "expect": { "ok": "1" }
+    },
+    {
+      "name": "release_amount_refuses_epoch_past_the_schedule",
+      "op": "release_amount",
+      "entitlement": "1",
+      "epoch": "5",
+      "expect": { "err": "EpochOutOfRange" }
+    },
+    {
+      "name": "released_delta_first_tranche",
+      "op": "released_delta",
+      "entitlement": "400",
+      "previous_epoch": "0",
+      "epoch": "1",
+      "policy": {
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "budget": "400",
+        "eligible_total": "1000"
+      },
+      "expect": { "ok": "100" }
+    },
+    {
+      "name": "released_delta_catch_up_three_epochs_at_once",
+      "op": "released_delta",
+      "entitlement": "400",
+      "previous_epoch": "0",
+      "epoch": "3",
+      "policy": {
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "budget": "400",
+        "eligible_total": "1000"
+      },
+      "expect": { "ok": "300" }
+    },
+    {
+      "name": "released_delta_final_epoch_pays_the_remainder",
+      "op": "released_delta",
+      "entitlement": "400",
+      "previous_epoch": "3",
+      "epoch": "4",
+      "policy": {
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "budget": "400",
+        "eligible_total": "1000"
+      },
+      "expect": { "ok": "100" }
+    },
+    {
+      "name": "released_delta_zero_is_a_normal_outcome",
+      "op": "released_delta",
+      "entitlement": "1",
+      "previous_epoch": "0",
+      "epoch": "1",
+      "expect": { "ok": "0" }
+    },
+    {
+      "name": "released_delta_zero_then_the_unit_at_the_end",
+      "op": "released_delta",
+      "entitlement": "1",
+      "previous_epoch": "3",
+      "epoch": "4",
+      "expect": { "ok": "1" }
+    },
+    {
+      "name": "released_delta_same_epoch_is_zero_not_refused",
+      "op": "released_delta",
+      "entitlement": "400",
+      "previous_epoch": "2",
+      "epoch": "2",
+      "policy": {
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "budget": "400",
+        "eligible_total": "1000"
+      },
+      "expect": { "ok": "0" }
+    },
+    {
+      "name": "released_delta_refuses_descending_epochs",
+      "op": "released_delta",
+      "entitlement": "400",
+      "previous_epoch": "3",
+      "epoch": "2",
+      "policy": {
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "budget": "400",
+        "eligible_total": "1000"
+      },
+      "expect": { "err": "DeltaUnderflow" }
+    },
+    {
+      "name": "released_delta_refuses_epoch_zero",
+      "op": "released_delta",
+      "entitlement": "400",
+      "previous_epoch": "0",
+      "epoch": "0",
+      "policy": {
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "budget": "400",
+        "eligible_total": "1000"
+      },
+      "expect": { "err": "EpochOutOfRange" }
+    },
+    {
+      "name": "released_delta_refuses_previous_epoch_past_the_schedule",
+      "op": "released_delta",
+      "entitlement": "400",
+      "previous_epoch": "5",
+      "epoch": "4",
+      "policy": {
+        "claim_window_topos": "16",
+        "topos_per_epoch": "10",
+        "budget": "400",
+        "eligible_total": "1000"
+      },
+      "expect": { "err": "PreviousEpochOutOfRange" }
+    },
+    {
+      "name": "released_delta_refuses_descending_epochs_when_due_is_equal",
+      "op": "released_delta",
+      "entitlement": "1",
+      "previous_epoch": "3",
+      "epoch": "2",
+      "expect": {
+        "err": "DeltaUnderflow"
+      }
+    }
+  ]
+}
