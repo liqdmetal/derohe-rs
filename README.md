@@ -24,7 +24,7 @@ as a black-box test oracle and never committed. See `NOTICE.md`.
 
 Three test-count figures circulate for this repo and describe three different subjects. The table above carries the verified count at HEAD `89124fe` (78 + 9); the three historical figures are:
 
-- **71 unit + 4 integration** was this table's figure before 2026-12-20 (and is still the figure in the `cargo test --release` comment below). It predates HEAD `89124fe` and does not match it. The table now states the verified count at `89124fe`: **78 `#[test]` unit tests in `crypto/src` and 9 integration tests in `crypto/tests`** (87 total, 1 ignored in `crypto/src/wallet_state.rs`), counted read-only via `git grep '#\[test\]' 89124fe`.
+- **71 unit + 4 integration** was this table's figure before 2026-12-20, and the `cargo test --release` comment carried the 71 until the same day. It predates HEAD `89124fe` and does not match it. The table and that comment now both state the verified count at `89124fe`: **78 `#[test]` unit tests in `crypto/src` and 9 integration tests in `crypto/tests`** (87 total, 1 ignored in `crypto/src/wallet_state.rs`), counted read-only via `git grep '#\[test\]' 89124fe`.
 - **80 unit + 9 lifecycle** (untracked track doc `docs/hf4-consensus-parity.md`) is a receipt for the `cargo test --release --offline` run dated 2026-11-27 at the track base `ef200ca`, not a census at `89124fe`; its 9 agrees with `89124fe`'s integration count but its 80 does not match `89124fe`'s 78.
 - **133 passed + 4 ignored = 137** (same untracked doc) is a receipt for the detached-worktree run at candidate commit `691ffafd` on branch `feature/hf4-asset-swaps`, not for the `hf4-consensus-parity` HEAD; it includes tests outside the `89124fe` tree and is not comparable to the 78 + 9 census above.
 ## Layout
@@ -69,7 +69,7 @@ derohe-reference/  Go reference (gitignored; differential oracle only)
 ```bash
 # differential suite (builds both oracles, runs all vectors)
 python3 harness/difftest.py
-cd crypto && cargo test --release        # 71 unit tests
+cd crypto && cargo test --release        # 78 unit tests
 
 # node: sync + mine + wallet in one (`node.exe` on Windows)
 ./crypto/target/release/node \
