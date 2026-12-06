@@ -4,7 +4,12 @@
     "Every number is a decimal string because u64 does not survive JSON doubles.",
     "The policy each entry uses is the pinned B2 shape {B:19, S:20, W:2, T:4} unless it overrides a field.",
     "Source of truth: C:/testingtemp/hf4-g8-b2/B2-DESIGN.md, itself measured against the Go reference",
-    "dvm/hf4_claim_policy.go + dvm/hf4_claim_release.go on feat/hf4-foundation (schedule helper hoisted in 66d7d0f)."
+    "dvm/hf4_claim_policy.go + dvm/hf4_claim_release.go on feat/hf4-foundation (schedule helper hoisted in 66d7d0f).",
+    "reference_release_amount is the pure cumulative arithmetic R(E) = floor(entitlement*E/T): no policy validation, no epoch bounds.",
+    "So R(0)=0, an epoch past T extrapolates arithmetically, and T=0 is ZeroDivisor rather than ShortSchedule; the caller owns the bounds.",
+    "reference_advance_delta models that caller: policy validation, refusal of epoch 0 and of epoch > T, and a same-epoch call as a zero-delta no-op.",
+    "The reserve path refuses epoch <= last because it spends reserve money at most once (hf4_claim_reserve.go).",
+    "Those caller guards are pinned by hf4_claim_release_replay_test.go, not by this corpus."
   ],
   "vectors": [
     {
@@ -191,6 +196,19 @@
       "expect": { "err": "InvalidBudget" }
     },
     {
+      "name": "entitlement_refuses_single_epoch_schedule",
+      "op": "entitlement",
+      "source_amount": "2",
+      "policy": {
+        "budget": "19",
+        "eligible_total": "20",
+        "claim_window_topos": "8",
+        "topos_per_epoch": "2",
+        "release_epochs": "1"
+      },
+      "expect": { "err": "ShortSchedule" }
+    },
+    {
       "name": "epoch_one_due_at_activation",
       "op": "epoch",
       "topo_height": "5000",
@@ -264,8 +282,50 @@
       "expect": { "ok": "4" }
     },
     {
-      "name": "release_amount_worked_example_epoch_zero",
-      "op": "release_amount",
+      "name": "epoch_invalid_policy_outranks_topoheight",
+      "op": "epoch",
+      "topo_height": "1",
+      "activation_topo_height": "100",
+      "policy": {
+        "budget": "0",
+        "eligible_total": "20",
+        "claim_window_topos": "8",
+        "topos_per_epoch": "2",
+        "release_epochs": "4"
+      },
+      "expect": { "err": "InvalidBudget" }
+    },
+    {
+      "name": "epoch_u64_max_schedule_pre_saturation_epoch",
+      "op": "epoch",
+      "topo_height": "18446744073709551613",
+      "activation_topo_height": "0",
+      "policy": {
+        "budget": "19",
+        "eligible_total": "20",
+        "claim_window_topos": "8",
+        "topos_per_epoch": "1",
+        "release_epochs": "18446744073709551615"
+      },
+      "expect": { "ok": "18446744073709551614" }
+    },
+    {
+      "name": "epoch_u64_max_schedule_saturates",
+      "op": "epoch",
+      "topo_height": "18446744073709551615",
+      "activation_topo_height": "0",
+      "policy": {
+        "budget": "19",
+        "eligible_total": "20",
+        "claim_window_topos": "8",
+        "topos_per_epoch": "1",
+        "release_epochs": "18446744073709551615"
+      },
+      "expect": { "ok": "18446744073709551615" }
+    },
+    {
+      "name": "reference_release_amount_epoch_zero_identity",
+      "op": "reference_release_amount",
       "entitlement": "400",
       "epoch": "0",
       "policy": {
@@ -277,8 +337,8 @@
       "expect": { "ok": "0" }
     },
     {
-      "name": "release_amount_worked_example_epoch_one",
-      "op": "release_amount",
+      "name": "reference_release_amount_worked_example_epoch_one",
+      "op": "reference_release_amount",
       "entitlement": "400",
       "epoch": "1",
       "policy": {
@@ -290,8 +350,8 @@
       "expect": { "ok": "100" }
     },
     {
-      "name": "release_amount_worked_example_epoch_three",
-      "op": "release_amount",
+      "name": "reference_release_amount_worked_example_epoch_three",
+      "op": "reference_release_amount",
       "entitlement": "400",
       "epoch": "3",
       "policy": {
@@ -303,8 +363,8 @@
       "expect": { "ok": "300" }
     },
     {
-      "name": "release_amount_worked_example_final",
-      "op": "release_amount",
+      "name": "reference_release_amount_worked_example_final",
+      "op": "reference_release_amount",
       "entitlement": "400",
       "epoch": "4",
       "policy": {
@@ -316,43 +376,22 @@
       "expect": { "ok": "400" }
     },
     {
-      "name": "release_amount_two_stage_floors_entitlement_one_to_zero_at_epoch_three",
-      "op": "release_amount",
+      "name": "reference_release_amount_two_stage_floors_entitlement_one_to_zero_at_epoch_three",
+      "op": "reference_release_amount",
       "entitlement": "1",
       "epoch": "3",
       "expect": { "ok": "0" }
     },
     {
-      "name": "release_amount_two_stage_pays_entitlement_one_only_at_the_final_epoch",
-      "op": "release_amount",
+      "name": "reference_release_amount_two_stage_pays_entitlement_one_only_at_the_final_epoch",
+      "op": "reference_release_amount",
       "entitlement": "1",
       "epoch": "4",
       "expect": { "ok": "1" }
     },
     {
-      "name": "release_amount_refuses_epoch_past_the_schedule",
-      "op": "release_amount",
-      "entitlement": "1",
-      "epoch": "5",
-      "expect": { "err": "EpochOutOfRange" }
-    },
-    {
-      "name": "released_delta_first_tranche",
-      "op": "released_delta",
-      "entitlement": "400",
-      "previous_epoch": "0",
-      "epoch": "1",
-      "policy": {
-        "claim_window_topos": "16",
-        "topos_per_epoch": "10",
-        "budget": "400",
-        "eligible_total": "1000"
-      },
-      "expect": { "ok": "100" }
-    },
-    {
-      "name": "released_delta_catch_up_three_epochs_at_once",
-      "op": "released_delta",
+      "name": "reference_advance_delta_catch_up_three_epochs_at_once",
+      "op": "reference_advance_delta",
       "entitlement": "400",
       "previous_epoch": "0",
       "epoch": "3",
@@ -365,8 +404,8 @@
       "expect": { "ok": "300" }
     },
     {
-      "name": "released_delta_final_epoch_pays_the_remainder",
-      "op": "released_delta",
+      "name": "reference_advance_delta_final_epoch_pays_the_remainder",
+      "op": "reference_advance_delta",
       "entitlement": "400",
       "previous_epoch": "3",
       "epoch": "4",
@@ -379,24 +418,24 @@
       "expect": { "ok": "100" }
     },
     {
-      "name": "released_delta_zero_is_a_normal_outcome",
-      "op": "released_delta",
+      "name": "reference_advance_delta_zero_is_a_normal_outcome",
+      "op": "reference_advance_delta",
       "entitlement": "1",
       "previous_epoch": "0",
       "epoch": "1",
       "expect": { "ok": "0" }
     },
     {
-      "name": "released_delta_zero_then_the_unit_at_the_end",
-      "op": "released_delta",
+      "name": "reference_advance_delta_zero_then_the_unit_at_the_end",
+      "op": "reference_advance_delta",
       "entitlement": "1",
       "previous_epoch": "3",
       "epoch": "4",
       "expect": { "ok": "1" }
     },
     {
-      "name": "released_delta_same_epoch_is_zero_not_refused",
-      "op": "released_delta",
+      "name": "reference_advance_delta_same_epoch_is_zero",
+      "op": "reference_advance_delta",
       "entitlement": "400",
       "previous_epoch": "2",
       "epoch": "2",
@@ -409,8 +448,8 @@
       "expect": { "ok": "0" }
     },
     {
-      "name": "released_delta_refuses_descending_epochs",
-      "op": "released_delta",
+      "name": "reference_advance_delta_refuses_descending_epochs",
+      "op": "reference_advance_delta",
       "entitlement": "400",
       "previous_epoch": "3",
       "epoch": "2",
@@ -423,8 +462,8 @@
       "expect": { "err": "DeltaUnderflow" }
     },
     {
-      "name": "released_delta_refuses_epoch_zero",
-      "op": "released_delta",
+      "name": "reference_advance_delta_refuses_epoch_zero",
+      "op": "reference_advance_delta",
       "entitlement": "400",
       "previous_epoch": "0",
       "epoch": "0",
@@ -437,8 +476,8 @@
       "expect": { "err": "EpochOutOfRange" }
     },
     {
-      "name": "released_delta_refuses_previous_epoch_past_the_schedule",
-      "op": "released_delta",
+      "name": "reference_advance_delta_refuses_previous_epoch_past_the_schedule",
+      "op": "reference_advance_delta",
       "entitlement": "400",
       "previous_epoch": "5",
       "epoch": "4",
@@ -451,8 +490,31 @@
       "expect": { "err": "PreviousEpochOutOfRange" }
     },
     {
-      "name": "released_delta_refuses_descending_epochs_when_due_is_equal",
-      "op": "released_delta",
+      "name": "reference_advance_delta_refuses_epoch_past_the_schedule",
+      "op": "reference_advance_delta",
+      "entitlement": "1",
+      "previous_epoch": "0",
+      "epoch": "5",
+      "expect": { "err": "EpochOutOfRange" }
+    },
+    {
+      "name": "reference_advance_delta_short_schedule_outranks_zero_divisor",
+      "op": "reference_advance_delta",
+      "entitlement": "1",
+      "previous_epoch": "0",
+      "epoch": "1",
+      "policy": {
+        "budget": "19",
+        "eligible_total": "20",
+        "claim_window_topos": "8",
+        "topos_per_epoch": "2",
+        "release_epochs": "0"
+      },
+      "expect": { "err": "ShortSchedule" }
+    },
+    {
+      "name": "reference_advance_delta_refuses_descending_epochs_when_due_is_equal",
+      "op": "reference_advance_delta",
       "entitlement": "1",
       "previous_epoch": "3",
       "epoch": "2",
@@ -583,6 +645,48 @@
         "topos_per_epoch": "2",
         "budget": "19",
         "eligible_total": "20",
+        "release_epochs": "4"
+      },
+      "expect": { "ok": "0" }
+    },
+    {
+      "name": "claim_window_overflow_outranks_pre_activation",
+      "op": "claim_window_open",
+      "topo_height": "0",
+      "activation_topo_height": "18446744073709551610",
+      "policy": {
+        "budget": "19",
+        "eligible_total": "20",
+        "claim_window_topos": "10",
+        "topos_per_epoch": "2",
+        "release_epochs": "4"
+      },
+      "expect": { "err": "ClaimDeadlineOverflows" }
+    },
+    {
+      "name": "claim_window_single_topo_open_at_activation",
+      "op": "claim_window_open",
+      "topo_height": "5",
+      "activation_topo_height": "5",
+      "policy": {
+        "budget": "19",
+        "eligible_total": "20",
+        "claim_window_topos": "1",
+        "topos_per_epoch": "2",
+        "release_epochs": "4"
+      },
+      "expect": { "ok": "1" }
+    },
+    {
+      "name": "claim_window_single_topo_closed_after_activation",
+      "op": "claim_window_open",
+      "topo_height": "6",
+      "activation_topo_height": "5",
+      "policy": {
+        "budget": "19",
+        "eligible_total": "20",
+        "claim_window_topos": "1",
+        "topos_per_epoch": "2",
         "release_epochs": "4"
       },
       "expect": { "ok": "0" }

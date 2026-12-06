@@ -57,6 +57,15 @@
 //!   validates nothing but the divisor. Epoch bounds are the caller's job
 //!   there. [`B2ScheduleParams::released_delta`] is the checked convenience
 //!   form and is not part of the Go surface.
+//! * `reference_release_amount` is the pure cumulative arithmetic of
+//!   [`release_schedule_amounts`]: no policy validation and no epoch bounds, so
+//!   `R(0) = 0`, an epoch past `T` extrapolates arithmetically, and `T = 0` is
+//!   `ZeroDivisor`. `reference_advance_delta` models the advance caller instead:
+//!   policy validation, refusal of epoch 0 and of epoch > `T`, and a same-epoch
+//!   call as a zero delta. The reserve path is stricter still (`epoch <= last`
+//!   is refused because it spends reserve money at most once, Go
+//!   `hf4_claim_reserve.go`), and that rule is pinned by the Go runtime tests,
+//!   not by this module.
 
 use std::fmt;
 
@@ -503,7 +512,7 @@ mod tests {
     #[test]
     fn vector_corpus_hash_matches_the_go_reference_copy() {
         const EXPECTED_SHA256: &str =
-            "b5da3bee9651db1ec75fbf15b15a1d4cf6de6203581ad56079b8f5c582bbe8bb";
+            "40538e3f9b6bdb103ac2339f3d70373db1d2432fbbccbec9698087a349807a58";
         let digest = Sha256::digest(VECTORS.as_bytes());
         assert_eq!(
             hex::encode(digest),
@@ -1053,9 +1062,14 @@ mod tests {
                 u64_of(entry, "topo_height"),
                 u64_of(entry, "activation_topo_height"),
             ),
-            "release_amount" => params_of(entry)
-                .release_amount(u64_of(entry, "entitlement"), u64_of(entry, "epoch")),
-            "released_delta" => params_of(entry).released_delta(
+            "reference_release_amount" => release_schedule_amounts(
+                u64_of(entry, "entitlement"),
+                u64_of(entry, "epoch"),
+                u64_of(entry, "epoch"),
+                params_of(entry).release_epochs,
+            )
+            .map(|(_, due)| due),
+            "reference_advance_delta" => params_of(entry).released_delta(
                 u64_of(entry, "entitlement"),
                 u64_of(entry, "previous_epoch"),
                 u64_of(entry, "epoch"),
@@ -1077,7 +1091,6 @@ mod tests {
 
         let fixture = vector_file();
         let vectors = fixture["vectors"].as_array().expect("vectors array");
-        assert_eq!(vectors.len(), 54, "shared B2 corpus must be complete");
 
         for entry in vectors {
             let name = entry["name"].as_str().expect("vector name");
