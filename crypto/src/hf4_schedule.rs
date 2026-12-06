@@ -503,7 +503,7 @@ mod tests {
     #[test]
     fn vector_corpus_hash_matches_the_go_reference_copy() {
         const EXPECTED_SHA256: &str =
-            "f7a485710eda40998824e72ad48114f9f6de3fd48a7f96355134bc0f1b7a0a0e";
+            "b5da3bee9651db1ec75fbf15b15a1d4cf6de6203581ad56079b8f5c582bbe8bb";
         let digest = Sha256::digest(VECTORS.as_bytes());
         assert_eq!(
             hex::encode(digest),
@@ -520,106 +520,22 @@ mod tests {
         let vectors = fixture["vectors"].as_array().expect("vectors array");
         assert!(!vectors.is_empty(), "vector file must not be empty");
 
-        let mut seen = 0usize;
         for entry in vectors {
             let name = entry["name"].as_str().expect("vector name");
-            let op = entry["op"].as_str().expect("vector op");
-            let expected = &entry["expect"];
-
-            match op {
-                "mul_div_floor" => {
-                    let got =
-                        mul_div_floor(u64_of(entry, "a"), u64_of(entry, "b"), u64_of(entry, "d"));
-                    match expected.get("ok").and_then(Value::as_str) {
-                        Some(text) => assert_eq!(
-                            got.expect(name),
-                            text.parse::<u64>().expect("expected value"),
-                            "{name}"
-                        ),
-                        None => assert_eq!(
-                            error_name(&got.expect_err(name)),
-                            expected["err"].as_str().unwrap(),
-                            "{name}"
-                        ),
-                    }
-                }
-                "entitlement" => {
-                    let params = params_of(entry);
-                    let got = params.entitlement(u64_of(entry, "source_amount"));
-                    match expected.get("ok").and_then(Value::as_str) {
-                        Some(text) => assert_eq!(
-                            got.expect(name),
-                            text.parse::<u64>().expect("expected value"),
-                            "{name}"
-                        ),
-                        None => assert_eq!(
-                            error_name(&got.expect_err(name)),
-                            expected["err"].as_str().unwrap(),
-                            "{name}"
-                        ),
-                    }
-                }
-                "epoch" => {
-                    let params = params_of(entry);
-                    let got = params.epoch_at_topo_height(
-                        u64_of(entry, "topo_height"),
-                        u64_of(entry, "activation_topo_height"),
-                    );
-                    match expected.get("ok").and_then(Value::as_str) {
-                        Some(text) => assert_eq!(
-                            got.expect(name),
-                            text.parse::<u64>().expect("expected value"),
-                            "{name}"
-                        ),
-                        None => assert_eq!(
-                            error_name(&got.expect_err(name)),
-                            expected["err"].as_str().unwrap(),
-                            "{name}"
-                        ),
-                    }
-                }
-                "release_amount" => {
-                    let params = params_of(entry);
-                    let got =
-                        params.release_amount(u64_of(entry, "entitlement"), u64_of(entry, "epoch"));
-                    match expected.get("ok").and_then(Value::as_str) {
-                        Some(text) => assert_eq!(
-                            got.expect(name),
-                            text.parse::<u64>().expect("expected value"),
-                            "{name}"
-                        ),
-                        None => assert_eq!(
-                            error_name(&got.expect_err(name)),
-                            expected["err"].as_str().unwrap(),
-                            "{name}"
-                        ),
-                    }
-                }
-                "released_delta" => {
-                    let params = params_of(entry);
-                    let got = params.released_delta(
-                        u64_of(entry, "entitlement"),
-                        u64_of(entry, "previous_epoch"),
-                        u64_of(entry, "epoch"),
-                    );
-                    match expected.get("ok").and_then(Value::as_str) {
-                        Some(text) => assert_eq!(
-                            got.expect(name),
-                            text.parse::<u64>().expect("expected value"),
-                            "{name}"
-                        ),
-                        None => assert_eq!(
-                            error_name(&got.expect_err(name)),
-                            expected["err"].as_str().unwrap(),
-                            "{name}"
-                        ),
-                    }
-                }
-                other => panic!("unknown vector op {other}"),
+            let actual = vector_result(entry);
+            match entry["expect"].get("ok").and_then(Value::as_str) {
+                Some(text) => assert_eq!(
+                    actual.expect(name),
+                    text.parse::<u64>().expect("expected value"),
+                    "{name}"
+                ),
+                None => assert_eq!(
+                    error_name(&actual.expect_err(name)),
+                    entry["expect"]["err"].as_str().unwrap(),
+                    "{name}"
+                ),
             }
-            seen += 1;
         }
-        assert_eq!(seen, vectors.len());
     }
 
     /// `e = floor(m*B/S)` floors once, and its dust stays unissued.
@@ -1144,6 +1060,12 @@ mod tests {
                 u64_of(entry, "previous_epoch"),
                 u64_of(entry, "epoch"),
             ),
+            "claim_window_open" => params_of(entry)
+                .claim_window_open(
+                    u64_of(entry, "topo_height"),
+                    u64_of(entry, "activation_topo_height"),
+                )
+                .map(u64::from),
             other => panic!("unknown B2 schedule vector op {other}"),
         }
     }
@@ -1155,7 +1077,7 @@ mod tests {
 
         let fixture = vector_file();
         let vectors = fixture["vectors"].as_array().expect("vectors array");
-        assert_eq!(vectors.len(), 45, "shared B2 corpus must be complete");
+        assert_eq!(vectors.len(), 54, "shared B2 corpus must be complete");
 
         for entry in vectors {
             let name = entry["name"].as_str().expect("vector name");

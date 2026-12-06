@@ -460,5 +460,133 @@
         "err": "DeltaUnderflow"
       }
     }
+    ,
+    {
+      "name": "claim_window_pre_activation_is_closed",
+      "op": "claim_window_open",
+      "topo_height": "4",
+      "activation_topo_height": "5",
+      "policy": {
+        "claim_window_topos": "8",
+        "topos_per_epoch": "2",
+        "budget": "19",
+        "eligible_total": "20",
+        "release_epochs": "4"
+      },
+      "expect": { "ok": "0" }
+    },
+    {
+      "name": "claim_window_exact_open_at_activation",
+      "op": "claim_window_open",
+      "topo_height": "5",
+      "activation_topo_height": "5",
+      "policy": {
+        "claim_window_topos": "8",
+        "topos_per_epoch": "2",
+        "budget": "19",
+        "eligible_total": "20",
+        "release_epochs": "4"
+      },
+      "expect": { "ok": "1" }
+    },
+    {
+      "name": "claim_window_last_open_height",
+      "op": "claim_window_open",
+      "topo_height": "12",
+      "activation_topo_height": "5",
+      "policy": {
+        "claim_window_topos": "8",
+        "topos_per_epoch": "2",
+        "budget": "19",
+        "eligible_total": "20",
+        "release_epochs": "4"
+      },
+      "expect": { "ok": "1" }
+    },
+    {
+      "name": "claim_window_first_closed_height",
+      "op": "claim_window_open",
+      "topo_height": "13",
+      "activation_topo_height": "5",
+      "policy": {
+        "claim_window_topos": "8",
+        "topos_per_epoch": "2",
+        "budget": "19",
+        "eligible_total": "20",
+        "release_epochs": "4"
+      },
+      "expect": { "ok": "0" }
+    },
+    {
+      "name": "claim_window_zero_window_is_invalid_policy",
+      "op": "claim_window_open",
+      "topo_height": "5",
+      "activation_topo_height": "5",
+      "policy": {
+        "claim_window_topos": "0",
+        "topos_per_epoch": "2",
+        "budget": "19",
+        "eligible_total": "20",
+        "release_epochs": "4"
+      },
+      "expect": { "err": "ZeroWindowOrEpochSpan" }
+    },
+    {
+      "name": "claim_window_overflowing_deadline_is_refused",
+      "op": "claim_window_open",
+      "topo_height": "18446744073709551610",
+      "activation_topo_height": "18446744073709551610",
+      "policy": {
+        "claim_window_topos": "10",
+        "topos_per_epoch": "2",
+        "budget": "19",
+        "eligible_total": "20",
+        "release_epochs": "4"
+      },
+      "expect": { "err": "ClaimDeadlineOverflows" }
+    },
+    {
+      "name": "claim_window_invalid_policy_outranks_topoheight",
+      "op": "claim_window_open",
+      "topo_height": "0",
+      "activation_topo_height": "100",
+      "policy": {
+        "budget": "0",
+        "eligible_total": "20",
+        "claim_window_topos": "8",
+        "topos_per_epoch": "2",
+        "release_epochs": "4"
+      },
+      "expect": { "err": "InvalidBudget" }
+    },
+    {
+      "name": "claim_window_representable_deadline_at_u64_max_open",
+      "op": "claim_window_open",
+      "topo_height": "18446744073709551607",
+      "activation_topo_height": "18446744073709551607",
+      "policy": {
+        "claim_window_topos": "8",
+        "topos_per_epoch": "2",
+        "budget": "19",
+        "eligible_total": "20",
+        "release_epochs": "4"
+      },
+      "expect": { "ok": "1" }
+    },
+    {
+      "name": "claim_window_representable_deadline_at_u64_max_closed",
+      "op": "claim_window_open",
+      "topo_height": "18446744073709551615",
+      "activation_topo_height": "18446744073709551607",
+      "policy": {
+        "claim_window_topos": "8",
+        "topos_per_epoch": "2",
+        "budget": "19",
+        "eligible_total": "20",
+        "release_epochs": "4"
+      },
+      "expect": { "ok": "0" }
+    }
+
   ]
 }
