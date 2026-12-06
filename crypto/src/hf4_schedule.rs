@@ -93,6 +93,16 @@ pub enum ScheduleError {
         topo_height: u64,
         activation_topo_height: u64,
     },
+    /// `activation_topo_height + claim_window_topos` does not fit in `u64`.
+    ///
+    /// Both operands are chain state, and their sum is the deadline the window
+    /// is tested against. A wrapped sum is a deadline that names a topoheight
+    /// before the window opened, so the answer stays wrong for every height the
+    /// caller can actually reach. Go refuses this in `ClaimWindowOpen`.
+    ClaimDeadlineOverflows {
+        activation_topo_height: u64,
+        claim_window_topos: u64,
+    },
     /// The requested release epoch is outside `1..=release_epochs`.
     EpochOutOfRange { epoch: u64, release_epochs: u64 },
     /// The recorded prior epoch is outside `0..=release_epochs`.
@@ -156,6 +166,14 @@ impl fmt::Display for ScheduleError {
             } => write!(
                 f,
                 "b2 policy: topoheight {topo_height} precedes activation {activation_topo_height}"
+            ),
+            Self::ClaimDeadlineOverflows {
+                activation_topo_height,
+                claim_window_topos,
+            } => write!(
+                f,
+                "b2 policy: claim deadline topoheight overflows \
+                 (activation {activation_topo_height}, window {claim_window_topos})"
             ),
             Self::EpochOutOfRange {
                 epoch,
@@ -297,6 +315,37 @@ impl B2ScheduleParams {
         Ok(epoch + 1)
     }
 
+    /// `claim_window_open(h, H0)` is true on `[H0, H0 + W)`.
+    ///
+    /// This is the Go-parity twin of `HF4B2Policy.ClaimWindowOpen`. Without it
+    /// a portable port has to hand-roll `h < H0 + W`, and that expression is
+    /// wrong at the top of the `u64` range: `H0 + W` wraps to a small number, so
+    /// the deadline names a topoheight BELOW activation and every height the
+    /// caller can reach reads as past it. The window is then silently and
+    /// permanently closed rather than reported as unrepresentable.
+    ///
+    /// The overflow is refused BEFORE the `h >= H0` comparison, matching Go, so
+    /// a caller cannot get a `false` for a policy whose deadline does not
+    /// exist. `false` from this function always means "outside a deadline that
+    /// was representable", never "the arithmetic gave up".
+    pub fn claim_window_open(
+        &self,
+        topo_height: u64,
+        activation_topo_height: u64,
+    ) -> Result<bool, ScheduleError> {
+        self.validate()?;
+        let deadline = activation_topo_height
+            .checked_add(self.claim_window_topos)
+            .ok_or(ScheduleError::ClaimDeadlineOverflows {
+                activation_topo_height,
+                claim_window_topos: self.claim_window_topos,
+            })?;
+        if topo_height < activation_topo_height {
+            return Ok(false);
+        }
+        Ok(topo_height < deadline)
+    }
+
     /// `R(epoch) = floor(e * E / T)`, the cumulative total due after `epoch`.
     ///
     /// `epoch == 0` is the legitimate "nothing released yet" state and returns
@@ -423,6 +472,7 @@ mod tests {
             ScheduleError::QuotientExceedsU64 { .. } => "QuotientExceedsU64",
             ScheduleError::SourceOutOfRange { .. } => "SourceOutOfRange",
             ScheduleError::TopoBeforeActivation { .. } => "TopoBeforeActivation",
+            ScheduleError::ClaimDeadlineOverflows { .. } => "ClaimDeadlineOverflows",
             ScheduleError::EpochOutOfRange { .. } => "EpochOutOfRange",
             ScheduleError::PreviousEpochOutOfRange { .. } => "PreviousEpochOutOfRange",
             ScheduleError::DeltaUnderflow { .. } => "DeltaUnderflow",
