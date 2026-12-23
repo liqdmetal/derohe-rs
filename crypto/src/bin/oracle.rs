@@ -975,6 +975,10 @@ fn handle(id: i64, op: &str, raw: &Value) -> Value {
                 // ring order: Go's statement order — self must be at position
                 // 0 (witness_index[0]) and receiver at 1. The ring input from
                 // the harness is already Go's ring_order.
+                // The harness can publish this one: constant randomness would
+                // reveal the sender's key.
+                let mut randomness = vec![0u8; dero_crypto::tx_builder::PROOF_RANDOM_BYTES];
+                getrandom::getrandom(&mut randomness).map_err(|e| e.to_string())?;
                 let tx = dero_crypto::tx_builder::build_transaction(
                     &[dero_crypto::tx_builder::Transfer {
                         destination: dest.clone(),
@@ -993,7 +997,7 @@ fn handle(id: i64, op: &str, raw: &Value) -> Value {
                     max_bits,
                     0, // fees placeholder
                     &secret,
-                    &[0x5au8; 16384], // enough randomness for the proof draws (273 × 32)
+                    &randomness,
                 )?;
                 // bpp is the STATEMENT's own (2 for wallet txs) — NOT
                 // max_bits/8 (max_bits=9 → 1, which would corrupt the ring)

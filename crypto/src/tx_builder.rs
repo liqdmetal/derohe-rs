@@ -16,6 +16,7 @@ use crate::transaction::{Transaction, TX_BURN, TX_NORMAL, TX_SC};
 use crate::wallet::{calc_r, calc_u, encrypt_decrypt_user_data, generate_shared_secret};
 use blake2::Digest;
 
+/// Randomness one proof may use. Each transfer needs its own.
 pub const PROOF_RANDOM_BYTES: usize = 16_384;
 
 /// A single transfer request (mirrors Go rpc.Transfer).
@@ -37,7 +38,57 @@ pub struct RingMember {
     pub balance_decoded: u64,
 }
 
-/// Build a complete NORMAL (or SC) transaction.
+/// Build a one-transfer transaction that may be published. Every wallet must
+/// use this function and not [`build_transaction`]: the proof reveals the
+/// sender's key to anyone who knows the randomness it was made with, and the
+/// ring reveals the sender if they are always in the same place.
+///
+/// The ring is given as [sender, recipient, decoys...].
+#[allow(clippy::too_many_arguments)]
+pub fn sign_transaction(
+    transfer: Transfer,
+    ring: Vec<RingMember>,
+    block_hash: &[u8; 32],
+    height: u64,
+    scdata: &Arguments,
+    roothash: &[u8; 32],
+    max_bits: usize,
+    fees: u64,
+    sender_secret: &Fr,
+) -> Result<Transaction, String> {
+    let size = ring.len();
+    if !(2..=128).contains(&size) || !size.is_power_of_two() {
+        return Err("invalid ring size".into());
+    }
+    let mut random = vec![0u8; PROOF_RANDOM_BYTES + 2];
+    getrandom::getrandom(&mut random).map_err(|e| format!("randomness: {e}"))?;
+    let (place, proof) = random.split_at(2);
+    // The proof needs the two at positions of opposite parity.
+    let sender = usize::from(place[0]) & (size - 1);
+    let recipient = (usize::from(place[1]) & (size - 2)) | ((sender & 1) ^ 1);
+    let tx = build_transaction(
+        &[transfer],
+        &[ring],
+        sender,
+        recipient,
+        block_hash,
+        height,
+        scdata,
+        roothash,
+        max_bits,
+        fees,
+        sender_secret,
+        proof,
+    )?;
+    if !self_verify(&tx) {
+        return Err("the proof does not verify; is the balance current?".into());
+    }
+    Ok(tx)
+}
+
+/// Build a complete NORMAL (or SC) transaction from given randomness, for
+/// comparing with the reference. Never publish one made from randomness that
+/// is known or used before; wallets call [`sign_transaction`].
 ///
 /// Mirrors Go `BuildTransaction` exactly:
 ///   - ring/balance fetch happens in the caller (TransferPayload0);
@@ -390,4 +441,121 @@ pub fn self_verify(tx: &Transaction) -> bool {
         *scid_map.entry(p.scid).or_insert(0) += 1;
     }
     true
+}
+
+#[cfg(test)]
+mod signing_tests {
+    use super::*;
+    use crate::bulletproof::RandSource;
+    use ark_ff::Field;
+    use std::collections::HashSet;
+
+    const SECRET: u64 = 7;
+
+    fn ring() -> Vec<RingMember> {
+        (SECRET..SECRET + 8)
+            .map(|secret| {
+                let public = base_g() * Fr::from(secret);
+                let funds = if secret == SECRET { 50_000 } else { 0 };
+                RingMember {
+                    public_key: encode_compressed(&public),
+                    balance: ElGamal::new(public + base_g() * Fr::from(funds), base_g()),
+                    balance_decoded: funds,
+                }
+            })
+            .collect()
+    }
+
+    fn transfer() -> Transfer {
+        Transfer {
+            destination: String::new(),
+            amount: 100,
+            burn: 0,
+            scid: [0; 32],
+            payload_rpc: vec![],
+        }
+    }
+
+    fn sign() -> Transaction {
+        let none = Arguments::default();
+        let secret = Fr::from(SECRET);
+        sign_transaction(
+            transfer(),
+            ring(),
+            &[1; 32],
+            5,
+            &none,
+            &[2; 32],
+            24,
+            0,
+            &secret,
+        )
+        .unwrap()
+    }
+
+    fn build(count: usize, randomness: &[u8]) -> Result<Transaction, String> {
+        build_transaction(
+            &vec![transfer(); count],
+            &(0..count).map(|_| ring()).collect::<Vec<_>>(),
+            0,
+            1,
+            &[1; 32],
+            5,
+            &Arguments::default(),
+            &[2; 32],
+            24,
+            0,
+            &Fr::from(SECRET),
+            randomness,
+        )
+    }
+
+    /// The proof has s = c * secret + k, with k drawn from the randomness and
+    /// s and c published.
+    fn mask(tx: &Transaction, payload: usize) -> Fr {
+        let proof = tx.payloads[payload].proof.as_ref().unwrap();
+        proof.s_sk - proof.c * Fr::from(SECRET)
+    }
+
+    /// What an observer who guesses the randomness can compute.
+    fn recover(tx: &Transaction, randomness: &[u8]) -> bool {
+        let proof = tx.payloads[0].proof.as_ref().unwrap();
+        let mut draws = RandSource(randomness.to_vec());
+        (0..randomness.len() / 32)
+            .any(|_| (proof.s_sk - draws.next()) * proof.c.inverse().unwrap() == Fr::from(SECRET))
+    }
+
+    #[test]
+    fn signing_does_not_reveal_the_key() {
+        let constant = [0x5a; PROOF_RANDOM_BYTES];
+        let leaky = build(1, &constant).unwrap();
+        assert!(recover(&leaky, &constant), "the attack itself must work");
+        let (a, b) = (sign(), sign());
+        assert!(!recover(&a, &constant));
+        assert!(!recover(&b, &constant));
+        assert_ne!(mask(&a, 0), mask(&b, 0), "randomness was used twice");
+    }
+
+    #[test]
+    fn transfers_do_not_share_randomness() {
+        assert!(build(2, &[0x5a; PROOF_RANDOM_BYTES]).is_err());
+        let bytes: Vec<u8> = (0..2 * PROOF_RANDOM_BYTES as u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let tx = build(2, &bytes).unwrap();
+        assert_ne!(mask(&tx, 0), mask(&tx, 1));
+    }
+
+    #[test]
+    fn the_sender_is_not_always_in_the_same_place() {
+        let sender = base_g() * Fr::from(SECRET);
+        let places: HashSet<_> = (0..24)
+            .map(|_| {
+                let tx = sign();
+                let keys = &tx.payloads[0].statement.publickeylist;
+                keys.iter().position(|k| *k == sender).unwrap()
+            })
+            .collect();
+        assert!(places.len() > 1);
+    }
 }
