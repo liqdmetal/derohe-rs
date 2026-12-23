@@ -16,7 +16,7 @@ use dero_crypto::rpc_addr::address_to_compressed;
 use dero_crypto::rpc_args::{
     ArgValue, Argument, Arguments, DATA_HASH, DATA_STRING, DATA_UINT64, SC_ACTION, SC_CODE,
 };
-use dero_crypto::tx_builder::{build_transaction, RingMember, Transfer};
+use dero_crypto::tx_builder::{sign_transaction, RingMember, Transfer};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -290,13 +290,13 @@ fn main() {
         height,
         hex::encode(blid)[..16].to_string()
     );
-    let transfers = vec![Transfer {
+    let transfer = Transfer {
         destination: dest.clone(),
         amount,
         burn: if burn { amount } else { 0 }, // TX_BURN: the amount IS burned
         scid: [0u8; 32],
         payload_rpc: Vec::new(),
-    }];
+    };
     // SC install: SC_ACTION = 1 (SC_INSTALL), SC_CODE = the source.
     // SC call:   SC_ACTION = 0 (SC_CALL), SC_ID (hash) + entrypoint (string)
     //            + optional --arg k=v (Uint64) arguments
@@ -359,21 +359,10 @@ fn main() {
     if burn {
         println!("BURN tx: {amount} atomic to {dest}");
     }
-    let tx = build_transaction(
-        &transfers,
-        &[ring],
-        0,
-        1,
-        &blid,
-        height,
-        &scdata,
-        &roothash,
-        9,
-        0,
-        &secret,
-        &[0x5au8; 16384],
+    let tx = sign_transaction(
+        transfer, ring, &blid, height, &scdata, &roothash, 9, 0, &secret,
     )
-    .expect("build_transaction");
+    .expect("sign_transaction");
     if std::env::var("SC_DEBUG").is_ok() {
         let mb = tx.scdata.marshal_binary().unwrap_or_default();
         eprintln!(
