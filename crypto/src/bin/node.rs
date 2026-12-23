@@ -28,7 +28,7 @@ use dero_crypto::chain;
 use dero_crypto::curve::decode_compressed;
 use dero_crypto::graviton::Tree;
 use dero_crypto::transaction::Transaction;
-use dero_crypto::tx_builder::{build_transaction, RingMember, Transfer};
+use dero_crypto::tx_builder::{sign_transaction, RingMember, Transfer};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -902,13 +902,13 @@ fn handle_rpc(
             let height = st.height;
             drop(st);
             // build + verify + mempool
-            let transfers = vec![Transfer {
+            let transfer = Transfer {
                 destination: dest.to_string(),
                 amount,
                 burn: 0,
                 scid, // token SCID (zero = base asset)
                 payload_rpc: Vec::new(),
-            }];
+            };
             // SC install: SC_ACTION=1 (SC_INSTALL) + SC_CODE
             let scdata = if is_sc {
                 dero_crypto::rpc_args::Arguments(vec![
@@ -926,11 +926,9 @@ fn handle_rpc(
             } else {
                 dero_crypto::rpc_args::Arguments::default()
             };
-            let tx = match build_transaction(
-                &transfers,
-                &[ring],
-                0,
-                1,
+            let tx = match sign_transaction(
+                transfer,
+                ring,
                 &blid,
                 height,
                 &scdata,
@@ -938,7 +936,6 @@ fn handle_rpc(
                 9,
                 0,
                 &secret,
-                &[0x5au8; 16384],
             ) {
                 Ok(t) => t,
                 Err(e) => return json_err_id(-32000, &format!("build: {e}"), id),
