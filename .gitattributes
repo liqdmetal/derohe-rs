@@ -1,0 +1,2 @@
+crypto/src/hf4_schedule.rs text eol=lf
+crypto/tests/data/hf4-schedule-vectors.json -text

@@ -429,7 +429,7 @@ pub fn build_transfer(
     blid_hex: &str,
     height: u64,
 ) -> Result<String, JsValue> {
-    use dero_crypto::tx_builder::{build_transaction, RingMember, Transfer};
+    use dero_crypto::tx_builder::{sign_transaction, RingMember, Transfer};
     let w: Vec<String> = words.split_whitespace().map(|s| s.to_string()).collect();
     let seed = dero_crypto::mnemonics::words_to_key(&w)
         .map_err(|e| JsValue::from_str(&e))?;
@@ -481,18 +481,16 @@ pub fn build_transfer(
             rh.copy_from_slice(&b);
         }
     }
-    let transfers = vec![Transfer {
+    let transfer = Transfer {
         destination: dest_addr.to_string(),
         amount,
         burn: 0,
         scid: [0u8; 32],
         payload_rpc: Vec::new(),
-    }];
-    let tx = build_transaction(
-        &transfers,
-        &[ring],
-        0,
-        1,
+    };
+    let tx = sign_transaction(
+        transfer,
+        ring,
         &blid,
         height,
         &dero_crypto::rpc_args::Arguments::default(),
@@ -500,7 +498,6 @@ pub fn build_transfer(
         9,
         0,
         &secret,
-        &[0x5au8; 16384],
     )
     .map_err(|e| JsValue::from_str(&e))?;
     let blob = tx.serialize(2);

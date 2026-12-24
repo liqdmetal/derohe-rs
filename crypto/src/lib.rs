@@ -20,6 +20,8 @@ pub mod fft;
 pub mod fieldvector;
 pub mod graviton;
 pub mod hash_to_point;
+pub mod hf4_claim;
+pub mod hf4_schedule;
 pub mod innerproduct;
 pub mod keccak;
 pub mod mnemonics;
